@@ -48,7 +48,7 @@ class StudioModelTests(unittest.TestCase):
                 os.environ, TOKENFLOW_FREETOKEN_MODEL="", LOCALAPPDATA=str(self.root)
             ),
         ):
-            self.assertEqual(sm.ft.find_model(), path)
+            self.assertTrue(path.samefile(sm.ft.find_model()))
 
     def test_existing_service_borrowed(self):
         client = Mock()
