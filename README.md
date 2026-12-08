@@ -1,14 +1,32 @@
-# TokenFlow
+# TokenFlow 1.0
 
-**A local, low-token execution framework for AI Agent workflows.**
+**Send less context, switch models mid-conversation, and delegate multi-step work.**
 
-TokenFlow reduces unnecessary context before a task reaches a local model or an AI coding Harness. The core is intentionally small: Python standard library, deterministic preprocessing, a local HTTP UI, and optional adapters for FreeToken, Codex, Claude, and DSH.
+TokenFlow runs a project workspace on your computer. Search your files without a generation call, ask a model to work from selected excerpts, or run a plan with separate execution and review roles.
 
-Chinese documentation: [README.zh-CN.md](README.zh-CN.md).
+[Windows x64 installer](https://github.com/yifanchen12/TokenFlow/releases/latest/download/TokenFlow-Setup.exe) · [Portable EXE](https://github.com/yifanchen12/TokenFlow/releases/latest/download/TokenFlow.exe) · [SHA-256](https://github.com/yifanchen12/TokenFlow/releases/latest/download/SHA256SUMS.txt) · [中文说明](README.zh-CN.md) · [Release notes](docs/release-1.0.md)
 
-Download `TokenFlow.exe` and `SHA256SUMS.txt` from the [latest Windows release](https://github.com/yifanchen12/TokenFlow/releases/latest). Compare the checksum with `Get-FileHash .\TokenFlow.exe` in PowerShell before opening the executable.
+## Start here
 
-To reserve the GPU for other applications, choose **仅远程 API** (remote API only). Save a remote HTTPS connection in Settings, select it as the complex-task connection and apply it to planning, execution and review. Text and spreadsheet processing runs on the CPU. Model calls use the remote API, and inputs requiring OCR prompt you to supply text.
+1. Back up projects and stop any previous service before upgrading. Install or run the portable executable. The workspace opens at `http://127.0.0.1:8765/` by default.
+2. Create a project, add a document, and ask a question. Local retrieval returns passages and sources without an API key.
+3. For generation, configure your own providers in Settings / Classic Console. Bring your own model weights, accounts and quotas.
+4. Use the power button to stop the service. Closing a browser tab leaves the service running.
+
+## Three ways to work
+
+| Goal | Action | What to check |
+| --- | --- | --- |
+| Reduce input | Preview selected passages and compare estimated input sizes | Read the full source when omitted context could change the answer |
+| Switch models | Choose a new model and supported reasoning effort in the same chat | TokenFlow assembles the next request from available history and sources. Long histories may be shortened |
+| Delegate a task | Bind roles in the classic console, then choose 自动分工 in the project composer and review before running | Steps follow the configured policy and plan. Check the acceptance status. Planning and review may receive original material |
+
+Run `python scripts/eval_studio.py` to compare estimated inputs on 60 repository cases used in development. String retention and input size cannot establish answer quality or billing savings. Multi-stage work can increase total usage.
+
+Keep the service on loopback. Project backups are unencrypted. Review data before sending it to a provider. Windows builds are unsigned. Verify the checksum before opening. For source use, install Python 3.10+, run `python -m pip install -r requirements-windows.txt` on Windows, then `python tokenflow.py`.
+
+<details>
+<summary>Classic console, adapters, API reference and earlier evaluations</summary>
 
 ## Highlights
 
@@ -493,3 +511,5 @@ python eval_workflow.py --self-check
 ```
 
 The V4 generator creates 60 independently labelled synthetic cases across revision ledgers, unit conversion, dependency timing, joins, threshold policies and budget selection. Labels are checked by separate reference calculations. See the [evidence-checking report (Chinese)](docs/reports/evidence-checks-2026-10-22.zh-CN.md) for validation scope and remaining limitations.
+
+</details>

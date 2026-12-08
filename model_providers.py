@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from threading import Lock
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from urllib.parse import urlsplit
 
 
@@ -212,7 +212,10 @@ class OpenAICompatibleProvider:
                 headers["Authorization"] = f"Bearer {key}"
         request = Request((base_url or self.base_url) + path, data=body, headers=headers, method=method)
         try:
-            with build_opener(NoProviderRedirect()).open(request, timeout=self.timeout) as response:
+            handlers = [NoProviderRedirect()]
+            if is_loopback_url(base_url or self.base_url):
+                handlers.append(ProxyHandler({}))
+            with build_opener(*handlers).open(request, timeout=self.timeout) as response:
                 return _read_json(response)
         except HTTPError as exc:
             raise ProviderError(f"{self.spec.name} HTTP {exc.code}") from exc
@@ -224,7 +227,7 @@ class OpenAICompatibleProvider:
         data = value.get("data", [])
         return [item["id"] for item in data if isinstance(item, dict) and isinstance(item.get("id"), str)]
 
-    def chat(self, model: str, messages: list[dict[str, Any]], max_tokens: int = 1024, *, context_window: int | None = None, response_schema: dict | None = None) -> dict[str, Any]:
+    def chat(self, model: str, messages: list[dict[str, Any]], max_tokens: int = 1024, *, context_window: int | None = None, response_schema: dict | None = None, reasoning_effort: str | None = None) -> dict[str, Any]:
         if self.spec.name == "omniroute":
             model = omniroute_model(model)
         if not model or any(char.isspace() for char in model):
@@ -248,10 +251,12 @@ class OpenAICompatibleProvider:
             return {"choices": [{"message": response.get("message", {}), "finish_reason": response.get("done_reason")}], "usage": usage}
         if response_schema is not None:
             raise ProviderError("当前连接未启用原生结构化输出")
-        return self._request(
-            "/chat/completions",
-            {"model": model, "messages": messages, "max_tokens": max_tokens, "stream": False},
-        )
+        payload = {"model": model, "messages": messages, "stream": False}
+        limit_key = "max_completion_tokens" if model.split("/")[-1].startswith(("gpt-5", "o1", "o3", "o4")) else "max_tokens"
+        payload[limit_key] = max_tokens
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
+        return self._request("/chat/completions", payload)
 
 
 def reported_usage(response: dict[str, Any]) -> dict[str, int]:

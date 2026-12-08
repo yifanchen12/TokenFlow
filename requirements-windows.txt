@@ -1,0 +1,7 @@
+pyinstaller==6.22.3
+pypdf
+rapidocr_onnxruntime==1.2.3
+PyMuPDF
+Pillow
+python-docx
+python-pptx

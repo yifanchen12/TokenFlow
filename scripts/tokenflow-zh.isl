@@ -1,0 +1,69 @@
+﻿; Chinese wizard text. Rare system error dialogs inherit Inno Setup defaults.
+[LangOptions]
+LanguageName=简体中文
+LanguageID=$0804
+LanguageCodePage=936
+
+[Messages]
+SetupAppTitle=安装
+SetupWindowTitle=安装 %1
+UninstallAppTitle=卸载
+UninstallAppFullTitle=卸载 %1
+ConfirmTitle=确认
+ButtonBack=上一步(&B)
+ButtonNext=下一步(&N)
+ButtonInstall=安装(&I)
+ButtonOK=确定
+ButtonCancel=取消
+ButtonYes=是(&Y)
+ButtonNo=否(&N)
+ButtonFinish=完成(&F)
+ButtonBrowse=浏览(&B)...
+ButtonWizardBrowse=浏览(&R)...
+ButtonNewFolder=新建文件夹(&M)
+SelectLanguageTitle=选择安装语言
+SelectLanguageLabel=请选择安装时使用的语言。
+BrowseDialogTitle=选择文件夹
+BrowseDialogLabel=请选择文件夹，然后点确定。
+WizardSelectDir=选择安装位置
+SelectDirDesc=将 [name] 安装到哪里？
+SelectDirLabel3=程序仅安装到当前 Windows 账户。升级前请在 TokenFlow 设置中关闭本地服务。
+SelectDirBrowseLabel=继续使用下方目录，或点浏览更改位置。
+DiskSpaceGBLabel=至少需要 [gb] GB 可用空间。
+DiskSpaceMBLabel=至少需要 [mb] MB 可用空间。
+WizardSelectTasks=快捷方式
+SelectTasksDesc=选择要创建的快捷方式。
+SelectTasksLabel2=也可以从开始菜单启动 [name]。
+WizardSelectProgramGroup=开始菜单
+SelectStartMenuFolderDesc=选择开始菜单文件夹。
+SelectStartMenuFolderLabel3=快捷方式将放在下方文件夹。
+SelectStartMenuFolderBrowseLabel=继续使用默认位置，或点浏览更改。
+WizardReady=准备安装
+ReadyLabel1=即将为当前用户安装 [name]。
+ReadyLabel2a=升级前请在应用中停止本地服务。确认后点安装。
+ReadyLabel2b=确认后点安装。
+ReadyMemoDir=安装位置
+ReadyMemoGroup=开始菜单
+ReadyMemoTasks=其他选项
+WizardPreparing=正在准备
+WizardInstalling=正在安装
+InstallingLabel=正在安装 [name]，请稍候。
+StatusCreateDirs=正在创建目录...
+StatusExtractFiles=正在写入文件...
+StatusCreateIcons=正在创建快捷方式...
+StatusCreateRegistryEntries=正在登记应用...
+StatusSavingUninstall=正在保存卸载信息...
+StatusRunProgram=正在完成安装...
+FinishedHeadingLabel=[name] 已安装
+FinishedLabelNoIcons=启动后，默认浏览器会打开本机工作台。
+FinishedLabel=可从开始菜单启动 [name]。默认浏览器会打开本机工作台。
+ClickFinish=点击完成退出安装程序。
+UninstallDisplayNameMarkCurrentUser=当前用户
+ConfirmUninstall=卸载 %1 吗？请先在设置中关闭本地服务。项目、聊天和连接数据会保留在本机。
+UninstallStatusLabel=正在卸载 %1，请稍候。
+UninstalledAll=%1 已卸载。本机项目、聊天和连接数据仍保留。
+
+[CustomMessages]
+CreateDesktopIcon=创建桌面快捷方式
+AdditionalIcons=其他快捷方式
+LaunchProgram=启动 %1

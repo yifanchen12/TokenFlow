@@ -699,7 +699,7 @@ class ConnectionClient(OpenAICompatibleProvider):
     def _request(self, path: str, payload: dict | None = None, *, base_url: str | None = None) -> dict:
         # Separate per-instance credentials: never mutate the server's environment.
         from urllib.error import HTTPError, URLError
-        from urllib.request import Request, build_opener
+        from urllib.request import Request, build_opener, ProxyHandler
         from model_providers import NoProviderRedirect, _read_json
         key = self.profile.get("api_key", "")
         headers = {"Accept": "application/json"}
@@ -714,7 +714,10 @@ class ConnectionClient(OpenAICompatibleProvider):
             headers["Content-Type"] = "application/json"
         request = Request((base_url or self.base_url) + path, data=body, headers=headers)
         try:
-            with build_opener(NoProviderRedirect()).open(request, timeout=self.timeout) as response:
+            handlers = [NoProviderRedirect()]
+            if is_loopback_url(base_url or self.base_url):
+                handlers.append(ProxyHandler({}))
+            with build_opener(*handlers).open(request, timeout=self.timeout) as response:
                 return _read_json(response)
         except HTTPError as exc:
             raise ProviderError(f"连接 HTTP {exc.code}；请检查协议、地址与 Key") from exc
@@ -738,9 +741,12 @@ class ConnectionClient(OpenAICompatibleProvider):
                 return self._request('/chat/completions', {
                     'model': model, 'messages': messages, 'max_tokens': max_tokens, 'stream': False,
                     'thinking': {'type': 'disabled'}, 'response_format': {'type': 'json_object'}})
-            return super().chat(model, messages, max_tokens)
+            return super().chat(model, messages, max_tokens, reasoning_effort=kwargs.get("reasoning_effort"))
         if protocol == "responses":
-            value = self._request("/responses", {"model": model, "input": messages, "max_output_tokens": max_tokens})
+            payload = {"model": model, "input": messages, "max_output_tokens": max_tokens}
+            if kwargs.get("reasoning_effort"):
+                payload["reasoning"] = {"effort": kwargs["reasoning_effort"]}
+            value = self._request("/responses", payload)
             if value.get("status") not in (None, "completed"):
                 raise ProviderError("Responses 输出未完成，请调整输出上限或缩小任务", usage=value.get("usage"))
             items = value.get("output") or []

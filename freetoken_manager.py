@@ -65,11 +65,24 @@ def find_model() -> Path | None:
     configured = os.environ.get("TOKENFLOW_FREETOKEN_MODEL")
     if configured:
         candidates.append(Path(configured))
-    candidates.extend(
-        [
-            Path(__file__).resolve().parent / "models" / DEFAULT_MODEL_NAME,
-        ]
-    )
+    marker = _windows_localappdata() / "TokenFlow" / "freetoken-model.txt"
+    try:
+        saved = Path(marker.read_text(encoding="utf-8-sig").strip())
+        if saved.is_absolute():
+            candidates.append(saved)
+    except (OSError, UnicodeError):
+        pass
+    roots = [Path(__file__).resolve().parent]
+    if getattr(sys, "frozen", False):
+        roots.insert(0, Path(sys.executable).resolve().parent)
+    for root in roots:
+        folder = root / "models"
+        candidates.append(folder / DEFAULT_MODEL_NAME)
+        # A single unpacked local checkpoint is unambiguous. Multiple custom
+        # checkpoints require an explicit TOKENFLOW_FREETOKEN_MODEL choice.
+        checkpoints = [p.parent for p in folder.glob("*/config.json") if p.is_file()]
+        if len(checkpoints) == 1:
+            candidates.extend(checkpoints)
     for candidate in candidates:
         if candidate.is_dir():
             return candidate.resolve()

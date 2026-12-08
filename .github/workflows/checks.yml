@@ -13,11 +13,15 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install build tools
-        run: python -m pip install pyinstaller==6.22.3 pypdf rapidocr_onnxruntime==1.2.3 PyMuPDF Pillow
+        run: python -m pip install -r requirements-windows.txt
       - name: Run checks
         shell: pwsh
         run: |
           python -m compileall -q .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest discover -p "test_studio*.py"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest test_omniroute_managed
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node scripts/test_ui.js
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -34,6 +38,10 @@ jobs:
         run: |
           python scripts/generate_eval_cases.py --output-dir tmp/synthetic-eval
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/eval_studio.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/eval_studio.py tmp/synthetic-eval/all.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python eval_workflow.py --cases tmp/synthetic-eval/all.json --report tmp/synthetic-direct.json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python eval_workflow.py --cases tmp/synthetic-eval/all.json --offline-task-context --report tmp/synthetic-context.json
@@ -45,14 +53,22 @@ jobs:
       - name: Build and smoke-test EXE
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onefile --windowed --name TokenFlow --collect-all rapidocr_onnxruntime --exclude-module torch --exclude-module pandas --exclude-module scipy --exclude-module pytest --exclude-module matplotlib --exclude-module tensorflow --exclude-module transformers launcher.py
+          python scripts/build_windows.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./scripts/smoke_exe.ps1
-          $hash = (Get-FileHash dist/TokenFlow.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  TokenFlow.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          python scripts/smoke_studio.py dist/TokenFlow.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/build_installer.ps1
+          ./scripts/smoke_installer.ps1
+          $lines = foreach ($name in 'TokenFlow.exe','TokenFlow-Setup.exe') {
+            $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $lines | Set-Content dist/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: TokenFlow-windows
           path: |
             dist/TokenFlow.exe
+            dist/TokenFlow-Setup.exe
             dist/SHA256SUMS.txt

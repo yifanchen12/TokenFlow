@@ -41,6 +41,13 @@ def self_check():
         'Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.'}}
     assert parse_events(encode([fixture[0],disabled,*fixture[1:]]))['isolation']['warnings'] == ['code_mode_disabled']
     assert not parse_events(encode([*fixture[:2],disabled,*fixture[2:]]))['ok']
+    notice = {'type':'item.completed','item':{'type':'error','message':
+        'Skill descriptions were shortened to fit the skills context budget. '
+        'Codex can still see every skill, but some descriptions are shorter. '
+        'Disable unused skills or plugins to leave more room for the rest.'}}
+    assert parse_events(encode([*fixture[:2],notice,*fixture[2:]]))['ok']
+    notice['item']['message'] += ' Unknown error.'
+    assert not parse_events(encode([*fixture[:2],notice,*fixture[2:]]))['ok']
     assert not parse_events(encode([fixture[0], {'type':'item.completed','item':{'type':'error','message':'unknown'}}, *fixture[1:]]))['ok']
     for kind in ('command_execution', 'mcp_tool_call', 'web_search', 'file_change', 'todo_list', 'unknown'):
         attempted = fixture[:2] + [{'type': 'item.started', 'item': {'type': kind, 'text': 'private-payload'}}] + fixture[2:]

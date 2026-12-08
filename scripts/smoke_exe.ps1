@@ -69,6 +69,8 @@ try {
     Invoke-RestMethod "$tfBase/api/store" -TimeoutSec 5 | Out-Null
     if (Test-Path -LiteralPath $tfDb) { throw 'Status read created a database' }
     $page = (Invoke-WebRequest "$tfBase/" -TimeoutSec 5 -UseBasicParsing).Content
+    if (-not $page.Contains('/api/studio/')) { throw 'EXE lacks project chat' }
+    $page = (Invoke-WebRequest "$tfBase/classic" -TimeoutSec 5 -UseBasicParsing).Content
     if (-not $page.Contains('omAllow') -or -not $page.Contains('/api/omniroute/preview')) { throw 'EXE contains stale UI' }
     if (-not $page.Contains('orchestrateTask') -or -not $page.Contains('connectionSetup')) { throw 'EXE lacks orchestration UI' }
     if (-not $page.Contains('settingsDialog') -or -not $page.Contains('tab-process') -or -not $page.Contains('copyResult')) { throw 'EXE lacks workspace drawer, result views or copying' }

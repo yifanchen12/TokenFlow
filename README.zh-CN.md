@@ -1,14 +1,40 @@
-# TokenFlow
+# TokenFlow 1.0
 
-**面向 AI Agent 工作流的本地低 Token 执行框架。**
+**少发 Token，换模型接着聊，复杂任务交给多个模型分工。**
 
-TokenFlow 在任务交给本地模型或 AI 编程 Harness 之前，先减少不必要的上下文。核心保持小而清晰：Python 标准库、确定性预处理、本地 HTTP 页面，以及可选的 FreeToken、Codex、Claude 和 DSH 适配器。
+TokenFlow 是运行在本机的项目工作台。把资料放进项目，先看这次提问需要哪些原文，再决定只查资料、调用一个模型，还是让多个角色按步骤完成任务。
 
-English documentation: [README.md](README.md)。
+[下载安装版](https://github.com/yifanchen12/TokenFlow/releases/latest/download/TokenFlow-Setup.exe) · [下载便携版](https://github.com/yifanchen12/TokenFlow/releases/latest/download/TokenFlow.exe) · [SHA-256](https://github.com/yifanchen12/TokenFlow/releases/latest/download/SHA256SUMS.txt) · [English](README.md) · [使用指南](docs/项目对话版使用指南.md)
 
-从 [最新 Windows 正式版](https://github.com/yifanchen12/TokenFlow/releases/latest) 下载 `TokenFlow.exe` 和 `SHA256SUMS.txt`，用 PowerShell 的 `Get-FileHash .\TokenFlow.exe` 核对后启动。
+## 第一次使用
 
-希望将显卡留给其他程序时，在工作台选择 **仅远程 API**，在设置中保存北邮或其他远程 HTTPS 连接，选为「复杂任务连接」并点击「应用到规划、执行与验收」。此模式用本机程序读取文本和表格，所有模型步骤都走远程连接。含扫描内容的 PDF 和图片会提示改用文本资料。本机模型目录可在设置中按需检测。
+1. 在 Windows x64 上安装，或直接运行便携版。升级前先备份项目，并用旧版的退出按钮停止服务。浏览器会打开本机工作台，默认地址为 `http://127.0.0.1:8765/`。
+2. 新建项目，导入文档或粘贴截图。先用默认的本地检索提问，核对命中的出处。这一步无需模型或 API Key。
+3. 需要生成时，打开「设置与经典控制台」配置自己的连接和模型，再回到项目选择模型。模型权重、云端账户和额度需自行准备。
+4. 结束时用工作台的电源按钮退出。仅关闭浏览器标签会保留本机服务。
+
+## 三条工作路径
+
+| 你想做什么 | 怎么用 | 需要留意 |
+| --- | --- | --- |
+| 少发无关资料 | 选择资料范围和精简模式，预览全文与选段输入，再发送 | 检索可能漏掉跨段条件。逐项核对、全文翻译或计算总体指标时，检查是否需要全文 |
+| 换模型继续讨论 | 在同一对话切换下一轮模型和可用的推理等级，直接追问 | 程序按策略组装历史和资料。长对话可能截取，外发前检查范围 |
+| 自动分工与验收 | 在经典控制台绑定规划、执行、验收及可选本地角色。在项目输入框选择「自动分工」，检查材料和配置后运行 | 程序按计划和既定策略派发。验收失败时查看原因。规划、验收和重试也会消耗额度 |
+
+例如，先在本机查发布规则，用模型 A 写建议，再切到 B 复核。对于需要反复交接的工作，可以把提取、推理与验收配置为不同角色，由程序传递步骤结果。配置远程角色时，原文也可能发给规划或验收服务。
+
+## 如何衡量节省
+
+运行 `python scripts/eval_studio.py` 可以复现仓库 60 道单文件用例的输入对照。它比较正文估算量，检查预先标出的必留文字。这些用例参与过调试。模型回答质量、服务附加指令、重试和实际账单需要另外测量。只查原文时可以避免生成调用，多阶段任务的总用量也可能更高。
+
+## 安装、隐私与开发
+
+- [1.0 发布说明与验收范围](docs/release-1.0.md)。安装版和便携版使用同一工作台。请校验下载文件，未签名程序可能触发 Windows 提示。
+- 项目库位于本机。备份 ZIP 可能含原件和对话，未加密。远程模型、网关和外部工具各有自己的数据处理方式。不要把本机服务直接暴露到公网。
+- 源码运行需要 Python 3.10+。Windows 完整依赖可用 `python -m pip install -r requirements-windows.txt` 安装。运行 `python tokenflow.py` 后打开本机地址。构建和测试见发布说明。
+
+<details>
+<summary>展开经典控制台、接口、模型适配与历史评测说明</summary>
 
 ## 核心能力
 
@@ -458,3 +484,5 @@ python eval_workflow.py --self-check
 ```
 
 V4 使用流水版本、单位换算、依赖排期、跨表关联、门槛减免和预算选优六类新结构，共 60 题；标准答案由规则生成并由独立参考算法复核。仍属于合成样本，不能代替人工标注的真实项目。详见[本轮证据检查验证报告](docs/reports/evidence-checks-2026-10-22.zh-CN.md)。
+
+</details>

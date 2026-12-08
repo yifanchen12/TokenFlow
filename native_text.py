@@ -60,6 +60,16 @@ def parse_events(output: str, *, failed=False, truncated=False) -> dict:
                         cached_total += cached
         elif kind in {'item.started', 'item.updated', 'item.completed'}:
             item = event.get('item', {})
+            # CLI 0.153 emits this informational catalog notice inside the turn.
+            # Match the complete notice so actual errors and tool events still fail.
+            if (started == 1 and not completed and kind == 'item.completed'
+                    and isinstance(item, dict) and item.get('type') == 'error'
+                    and item.get('message') == (
+                        'Skill descriptions were shortened to fit the skills context budget. '
+                        'Codex can still see every skill, but some descriptions are shorter. '
+                        'Disable unused skills or plugins to leave more room for the rest.')):
+                audit['warnings'].append('skill_descriptions_shortened')
+                continue
             if not started and kind == 'item.completed' and isinstance(item, dict) and item.get('type') == 'error':
                 message = item.get('message', '')
                 message = message if isinstance(message, str) else ''

@@ -1,6 +1,8 @@
-"""TokenFlow: a dependency-free local MVP for low-token agent workflows."""
+"""TokenFlow: local project conversations and multi-model task orchestration."""
 
 from __future__ import annotations
+
+from tokenflow_version import VERSION
 
 import argparse
 import ast
@@ -42,7 +44,7 @@ from token_counter import count_tokens, self_check as token_counter_self_check, 
 from document_parser import DocumentParseError, parse_document_bytes, parse_document_file, self_check as document_parser_self_check
 from jev_provider import JevError, decide as jev_decide, self_check as jev_self_check
 from model_providers import ProviderError, chat_messages, configure_omniroute, is_loopback_url, omniroute_config, omniroute_model, omniroute_preview, provider_status, reported_usage, self_check as provider_self_check, unified_chat
-from omniroute_manager import install as install_omniroute, self_check as omniroute_manager_self_check, start as start_omniroute, status as omniroute_status
+from omniroute_manager import install as install_omniroute, self_check as omniroute_manager_self_check, start as start_omniroute, status as omniroute_status, stop as stop_omniroute
 from pc_agent import PCAgentError, execute_actions, plan_actions, self_check as pc_agent_self_check
 from tokenflow_store import DocumentStore, self_check as store_self_check
 from runtime_config import RuntimeConfig, native_catalogs, ConnectionClient
@@ -525,7 +527,7 @@ def _run_harness(command: list[str], harness: str, prompt: str, env: dict[str, s
 
 def execute_harness(harness: str, model: str, prompt: str, backend: str = "direct",
                     *, cancel_event: threading.Event | None = None, text_only: bool = False,
-                    native_config: dict | None = None) -> dict[str, Any]:
+                    native_config: dict | None = None, effort: str = "auto") -> dict[str, Any]:
     if text_only and harness != "codex":
         raise ValueError("原生纯文本隔离目前仅支持 Codex")
     if backend == "omniroute":
@@ -535,6 +537,10 @@ def execute_harness(harness: str, model: str, prompt: str, backend: str = "direc
         raise RuntimeError(f"未检测到可用的 {harness} 命令")
     gateway = omniroute_config() if backend == "omniroute" else None
     command = build_harness_args(harness, model, prompt, os.getcwd(), executable, backend, gateway)
+    if effort != "auto":
+        if harness != "codex" or effort not in ("low", "medium", "high", "xhigh", "max", "ultra"):
+            raise ValueError("当前渠道不支持该推理等级")
+        command[len(executable)+1:len(executable)+1] = ["-c", "model_reasoning_effort=" + json.dumps(effort)]
     native = native_config if native_config is not None else (native_catalogs().get("codex", {}) if harness == 'codex' else {})
     if text_only and backend == "direct" and native.get("provider", "openai") != "openai":
         raise ValueError("自定义原生提供商尚不支持纯文本隔离，请使用已保存的 API 连接")
@@ -786,6 +792,21 @@ def _loopback_client(address: str) -> bool:
 
 
 class TokenFlowHandler(BaseHTTPRequestHandler):
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        # Reject DNS rebinding before serving either a session or an HTML page.
+        host, port = self.server.server_address[:2]
+        if _loopback_client(host):
+            allowed = {f"localhost:{port}", f"{host}:{port}"}
+            if port == 80:
+                allowed.update(("localhost", host))
+            hosts = self.headers.get_all("Host", [])
+            if len(hosts) != 1 or hosts[0].lower() not in allowed:
+                self._send_json({"error": "Invalid local host"}, 403)
+                return False
+        return True
+
     def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -838,7 +859,7 @@ class TokenFlowHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "无法读取本地配置或任务记录"}, 503)
             return
         if self.path == "/health":
-            self._send_json({"status": "ok"})
+            self._send_json({"status": "ok", "version": VERSION})
             return
         if self.path == "/api/session":
             self._send_json({"token": SESSION_TOKEN})
@@ -868,10 +889,19 @@ class TokenFlowHandler(BaseHTTPRequestHandler):
         if self.path == "/api/store":
             self._send_json(DocumentStore(initialize=False).status())
             return
-        if self.path in ("/", "/index.html"):
-            body = PAGE.replace("__TOKENFLOW_SESSION_TOKEN__", SESSION_TOKEN).encode("utf-8")
+        if self.path in ("/", "/index.html", "/classic", "/desktop"):
+            if self.path == "/classic":
+                page = PAGE
+            elif self.path == "/desktop":
+                from studio_desktop import PAGE as page
+            else:
+                from studio_ui import PAGE as page
+                page = page.replace("<title>TokenFlow</title>", f"<title>TokenFlow {VERSION}</title>", 1)
+            body = page.replace("__TOKENFLOW_SESSION_TOKEN__", SESSION_TOKEN).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -888,11 +918,21 @@ class TokenFlowHandler(BaseHTTPRequestHandler):
         ):
             self._send_json({"error": "请求来源或会话令牌无效"}, 403)
             return
-        if (self.path.startswith("/api/config/") or self.path.startswith("/api/tasks/") or self.path in {"/api/omniroute/config", "/api/omniroute/install", "/api/omniroute/start", "/api/omniroute/preview"}) \
+        if (self.path.startswith("/api/config/") or self.path.startswith("/api/tasks/") or self.path in {"/api/omniroute/config", "/api/omniroute/install", "/api/omniroute/start", "/api/omniroute/stop", "/api/omniroute/preview"}) \
                 and (not _loopback_client(self.client_address[0]) or not _valid_write_request(
                     self.headers.get("Origin") or "http://" + self.headers.get("Host", ""), self.headers.get("Host", ""),
                     self.headers.get("X-TokenFlow-Token", ""), self.server.server_address[1])):
             self._send_json({"error": "OmniRoute 安装和配置仅允许本机操作"}, 403)
+            return
+        if self.path.startswith("/api/studio/"):
+            host = self.headers.get("Host", "")
+            if not _loopback_client(self.client_address[0]) or not _valid_write_request(
+                    "http://" + host, host, self.headers.get("X-TokenFlow-Token", ""), self.server.server_address[1]):
+                self._send_json({"error": "工作区仅限本机访问"}, 403)
+                return
+            from studio_api import handle
+            payload, status = handle(self.path.removeprefix("/api/studio/"), self.headers, self.rfile)
+            self._send_json(payload, status)
             return
         if self.path == "/api/shutdown":
             self._send_json({"status": "shutting_down"})
@@ -915,6 +955,7 @@ class TokenFlowHandler(BaseHTTPRequestHandler):
             "/api/omniroute/config",
             "/api/omniroute/install",
             "/api/omniroute/start",
+            "/api/omniroute/stop",
             "/api/omniroute/preview",
             "/api/config/connection",
             "/api/config/discover",
@@ -1022,6 +1063,8 @@ class TokenFlowHandler(BaseHTTPRequestHandler):
                 result = install_omniroute()
             elif self.path == "/api/omniroute/start":
                 result = start_omniroute()
+            elif self.path == "/api/omniroute/stop":
+                result = stop_omniroute()
             elif self.path == "/api/run":
                 result = run_workflow(str(data.get("task", "")), str(data.get("content", "")))
             elif self.path == "/api/execute":
@@ -1320,9 +1363,10 @@ def self_check() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run the local TokenFlow MVP")
+    parser = argparse.ArgumentParser(description="Run the local TokenFlow workspace")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--version", action="version", version="TokenFlow " + VERSION)
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()
     if args.self_check:
@@ -1357,7 +1401,10 @@ def run_server(host: str = "127.0.0.1", port: int = 8765, *, open_browser: bool 
     finally:
         if server:
             server.server_close()
-        owner.close()
+        try:
+            stop_omniroute()
+        finally:
+            owner.close()
 
 
 if __name__ == "__main__":
