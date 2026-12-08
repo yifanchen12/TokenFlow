@@ -19,7 +19,9 @@ TokenFlow runs a project workspace on your computer. Search your files without a
 | --- | --- | --- |
 | Reduce input | Preview selected passages and compare estimated input sizes | Read the full source when omitted context could change the answer |
 | Switch models | Choose a new model and supported reasoning effort in the same chat | TokenFlow assembles the next request from available history and sources. Long histories may be shortened |
-| Delegate a task | Bind roles in the classic console, then choose 自动分工 in the project composer and review before running | Steps follow the configured policy and plan. Check the acceptance status. Planning and review may receive original material |
+| Delegate a task | From 1.0.1, select 自动 · 跨模型分工 and review the allowed models and materials. Use 按角色分工 for fixed role assignments | The planner may choose a different model per step. Simple tasks can skip planning. Planning and review may receive original material |
+
+Local auto stays local. Cross-model tasks use registered connections and supported native Codex text models within the current policy. Register local services first. Check availability and quota separately.
 
 Run `python scripts/eval_studio.py` to compare estimated inputs on 60 repository cases used in development. String retention and input size cannot establish answer quality or billing savings. Multi-stage work can increase total usage.
 

@@ -14,6 +14,9 @@ import urllib.request as http
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
+import runpy
+
+VERSION = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tokenflow_version.py"))["VERSION"]
 
 from docx import Document
 from PIL import Image, ImageDraw, ImageFont
@@ -88,7 +91,7 @@ def test(exe, root):
                 time.sleep(0.5)
         assert "X-TokenFlow-Token" in headers
         with http.urlopen(base + "/health") as response:
-            assert json.load(response)["version"] == "1.0.0"
+            assert json.load(response)["version"] == VERSION
         try:
             http.urlopen(http.Request(base + "/api/session", headers={"Host":"untrusted.invalid"}))
         except http.HTTPError as exc:

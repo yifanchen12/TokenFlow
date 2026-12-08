@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from runtime_config import RuntimeConfig
 from runtime_ownership import LIVE_STATES
 from studio_chat import chat, check, report
-from task_orchestrator import cancel_task, start_task
+from task_orchestrator import cancel_task, remote_api_target, start_task
 
 MODES = {
     "hybrid": "端云协作",
@@ -56,9 +56,71 @@ def routes(config):
     return rows
 
 
+def smart_config(store, selected):
+    """Resolve the candidate list server-side. A planner can only name its short IDs."""
+    settings = store.settings()
+    mode = settings["collaboration_mode"]
+    pool = {}
+    local = set()
+
+    def add(target, name, models):
+        for model in dict.fromkeys(models):
+            if model and model != "auto":
+                pool[f"m{len(pool)+1}"] = dict(target=target, model=model, label=f"{name} · {model}")
+
+    for p in store.profiles():
+        target = p["id"]
+        if mode == "local_only" and not p["local"]:
+            continue
+        if mode == "remote_only" and not remote_api_target(target, store):
+            continue
+        if p["local"]:
+            local.add(target)
+        location = "本地" if p["local"] else "外部"
+        host = urlsplit(p["base_url"]).hostname or ""
+        models = [m for m in p["models"] if not (p["protocol"] == "ollama" and "cloud" in m.lower())]
+        add(target, f"{p['name']} ({location} · {host})", models)
+
+    native = store.public()["native"]["codex"]
+    binding = settings["bindings"]["codex"]
+    if mode in ("hybrid", "configured") and binding["connection"] == "native" and native["provider"] == "openai":
+        from tokenflow import _resolve_harness_command
+        if _resolve_harness_command("codex"):
+            add("native:codex", "Codex CLI（外部 · 隔离文本）", [native["default_model"], *native["models"]])
+    if not pool:
+        raise ValueError("当前端云策略下没有候选模型。请在连接设置中登记模型，或选择单模型模式。")
+    if selected is None:
+        selected = list(pool)
+    if not isinstance(selected, list) or not selected or any(not isinstance(k, str) or k not in pool for k in selected):
+        raise ValueError("请至少选择一个当前允许的模型，重新预览分工。")
+    allowed = {k: v for k, v in pool.items() if k in selected}
+    candidates = [dict(id=k, label=v["label"], selected=k in allowed) for k, v in pool.items()]
+    settings["api_dispatch"] = False
+    choices = list(allowed.values())
+    for role in ROLES:
+        target = settings["roles"][role]
+        model = settings["role_models"][role]
+        if target == "native:codex":
+            if model == "auto":
+                model = binding["model"]
+            if binding["connection"] != "native":
+                target = binding["connection"]
+        options = [v for v in choices if role != "local" or v["target"] in local]
+        if not options:
+            settings["roles"][role] = settings["role_models"][role] = "auto"
+            continue
+        preferred = [v for v in options if v["target"] == target]
+        chosen = next((v for v in preferred if v["model"] == model), (preferred or options)[0])
+        settings["roles"][role], settings["role_models"][role] = chosen["target"], chosen["model"]
+    return store.for_smart_task(settings, allowed), candidates
+
+
 class Workflow:
     def __init__(self, data):
         self.config = RuntimeConfig().freeze()
+        self.candidates = []
+        if data.get("smart") is True:
+            self.config, self.candidates = smart_config(self.config, data.get("smart_ids"))
         self.policy = self.config.public()
         self.data = data
 
@@ -69,6 +131,7 @@ class Workflow:
             question,
             content,
             self.policy,
+            getattr(self.config, "smart_routes", None),
         ]
         return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
@@ -151,6 +214,7 @@ def outcome(record, meta):
     meta["workflow_steps"] = [
         {
             "instruction": str(step.get("instruction", ""))[:300],
+            "route_label": str(step.get("route_label", ""))[:300],
             "output": str(step.get("output", ""))[:1200],
             "status": STATES.get(step.get("status"), "未完成"),
         }
@@ -179,9 +243,14 @@ def dispatch(store, data, preview):
     args = dict(data, provider="workflow", model="auto", effort="auto", refine=False)
     response = chat(store, args, preview=preview, generate=workflow, limit=limit)
     if preview:
+        rows = routes(policy)
+        if workflow.candidates:
+            rows = [rows[0], rows[2].replace("执行", "单步默认", 1), rows[3]]
+            rows.extend(f"{k} · {v['label']}" for k, v in workflow.config.smart_routes.items())
         response.update(
             confirmation=workflow.digest(data["text"].strip(), response["content"]),
-            routes=routes(policy),
+            routes=rows,
+            candidates=workflow.candidates,
             mode=MODES[policy["collaboration_mode"]],
             max_calls=policy["max_calls"],
             limit=limit,

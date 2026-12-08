@@ -656,6 +656,12 @@ class FrozenConfig(RuntimeConfig):
         self.path = path
         self._profiles, self._settings, self._native = profiles, settings, native
 
+    def for_smart_task(self, settings, routes):
+        """Scope routing overrides to one reviewed task without changing saved roles."""
+        snapshot = FrozenConfig(self.path, self._profiles, settings, self._native)
+        snapshot.smart_routes = routes
+        return snapshot
+
     def profile(self, identity: str, secret: bool = False) -> dict:
         if identity not in self._profiles:
             raise ValueError("未找到本任务固定的提供商连接")

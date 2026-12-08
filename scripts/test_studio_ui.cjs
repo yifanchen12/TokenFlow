@@ -188,7 +188,58 @@ const { chromium } = require("playwright-core"),
         },
       }),
     );
+    const previews = [];
+    let submitted;
+    await p.route("**/api/studio/workflow_preview", (route) => {
+      const q = route.request().postDataJSON();
+      previews.push(q);
+      return route.fulfill({ json: {
+        confirmation: "preview-" + previews.length, mode: "测试", max_calls: 4,
+        candidates: ["m1", "m2"].map(id => ({
+          id, label: "候选 " + id, selected: !q.smart_ids || q.smart_ids.includes(id),
+        })),
+        routes: ["规划 · m1"], content: "测试材料",
+        meta: { steps: [], input_tokens: 4, original_tokens: 8 },
+      } });
+    });
+    await p.route("**/api/studio/workflow_send", (route) => {
+      submitted = route.request().postDataJSON();
+      return route.fulfill({ status: 400, json: { error: "模拟停止" } });
+    });
     await click("#model");
+    await p.locator("dialog select").first().selectOption("smart");
+    await p.locator("dialog input[type=checkbox]").check();
+    await txt("使用跨模型分工");
+    await p.reload();
+    await p.waitForSelector('#modelName:has-text("跨模型分工")');
+    await p.fill("#prompt", "测试模型分工");
+    await click("#preview");
+    await p.waitForSelector("#workflowRun");
+    await click("#close");
+    await p.press("#prompt", "Enter");
+    await p.waitForSelector("#workflowRun");
+    assert.equal(previews.length, 2);
+    assert(previews.every(q => q.smart === true));
+    assert.equal(submitted, undefined);
+    await p.locator('dialog input[value="m2"]').uncheck();
+    assert(await p.locator("#workflowRun").isDisabled());
+    await txt("更新分工预览");
+    await p.waitForSelector("#workflowRun");
+    assert.deepEqual(previews[2].smart_ids, ["m1"]);
+    assert.equal(await p.locator('dialog input[value="m2"]').isChecked(), false);
+    await click("#workflowRun");
+    await p.waitForSelector('#banner:has-text("模拟停止")');
+    assert.equal(submitted.smart, true);
+    assert.deepEqual(submitted.smart_ids, ["m1"]);
+    assert.equal(submitted.confirmation, "preview-3");
+    await p.unroute("**/api/studio/workflow_preview");
+    await p.unroute("**/api/studio/workflow_send");
+    await click("#workflow");
+    await p.waitForSelector("#workflowRun");
+    assert((await p.innerText("dialog")).includes("固定角色"));
+    await click("#close");
+    await click("#model");
+    await p.locator("dialog input[type=checkbox]").uncheck();
     await p.locator("dialog select").first().selectOption("mock");
     await p.locator("dialog select").nth(1).selectOption("sample");
     await p.locator("dialog select").nth(2).selectOption("high");

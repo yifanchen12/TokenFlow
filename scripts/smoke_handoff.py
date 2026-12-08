@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 def verify(call):
     calls = []
     fail_review = False
+    smart = False
 
     class Endpoint(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -32,6 +33,9 @@ def verify(call):
                                  reason="已核对原文", evidence=[]),
             }
             answer = answers[role]
+            if smart and role == "planner":
+                for step, route in zip(answer["steps"], (ids["local"], ids["executor"])):
+                    step.update(kind="model", route=route)
             if not isinstance(answer, str):
                 answer = json.dumps(answer, ensure_ascii=False)
             raw = json.dumps(dict(choices=[dict(message=dict(content=answer), finish_reason="stop")],
@@ -57,14 +61,18 @@ def verify(call):
         first = call("send", **args, model="draft", text="写一份简短草稿")
         second = call("send", **args, model="second", chat=first["chat"], text="请复核上一轮")
         assert first["chat"] == second["chat"] and "AX42" in calls[-1][1]
-        for fail_review in (False, True):
+        for smart, fail_review in ((False, False), (False, True), (True, False)):
             calls.clear()
             task = dict(project="default", text="根据材料提出活动建议，列出预算和人数并解释安排。",
-                        no_files=False, request_id=uuid.uuid4().hex)
+                        no_files=False, smart=smart, request_id=uuid.uuid4().hex)
             import base64
             task["files"] = [call("upload",project="default",name=uuid.uuid4().hex+".txt",
                 data=base64.b64encode("SOURCE-331 活动预算为 800 元，预计 40 人参加。".encode()).decode())["id"]]
             preview = call("workflow_preview", **task)
+            if smart:
+                ids = {r["label"].split(" · ")[-1]: r["id"] for r in preview["candidates"]}
+                task["smart_ids"] = [ids[r] for r in roles]
+                preview = call("workflow_preview", **task)
             assert not calls and "SOURCE-331" in preview["content"]
             result = call("workflow_send", **task, confirmation=preview["confirmation"])
             assert [c[0] for c in calls] == roles, [c[0] for c in calls]
@@ -77,7 +85,7 @@ def verify(call):
                 assert "800" in result["answer"]
             state = call("state",project="default",chat=result["chat"])
             assert state["messages"][-1]["content"] == result["answer"]
-        print("PASS packaged model switch, four-role delegation, review rejection and chat persistence")
+        print("PASS packaged model switch, fixed roles, per-step model routing, review rejection and chat persistence")
     finally:
         server.shutdown()
         server.server_close()

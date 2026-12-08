@@ -837,7 +837,7 @@ PAGE = r'''<!doctype html>
         </div>
         <div id="under" class="row">
           <button id="scope" data-i="folder"><span class="clip" id="scopeName">项目资料</span></button
-          ><span id="route" class="grow">仅本机</span><button id="workflow" title="按角色分工、交接与验收">自动分工</button><button id="preview" data-i="eye">预览上下文</button>
+          ><span id="route" class="grow">仅本机</span><button id="workflow" title="单次使用经典控制台的固定角色配置">按角色分工</button><button id="preview" data-i="eye">预览上下文</button>
         </div>
         <div class="shortcuts">
           <button id="import" data-i="upload">导入资料</button
@@ -984,6 +984,13 @@ PAGE = r'''<!doctype html>
         efforts: [],
         available: true,
         note: "仅返回原文摘录，不调用生成模型。",
+      };
+      const smart = {
+        id: "smart",
+        name: "自动 · 跨模型分工",
+        local: false,
+        available: true,
+        note: "输入任务后按发送，先选择本轮允许使用的模型并核对资料。确认后，程序按步骤分配模型。云端调用可能产生费用。只想在电脑上运行，请选「自动 · 仅本地」。",
       };
       let pending = "",
         noFiles = false;
@@ -1166,7 +1173,7 @@ PAGE = r'''<!doctype html>
         if (m.workflow_id) {
           for (const step of Array.isArray(m.workflow_steps) ? m.workflow_steps : []) {
             const section = el("details");
-            section.append(el("summary", step.status + " · " + step.instruction),
+            section.append(el("summary", [step.status, step.route_label, step.instruction].filter(Boolean).join(" · ")),
               el("p", "阶段输出摘录，完整记录见经典控制台。", "muted"),
               el("div", step.output || "没有阶段输出", "wrap"));
             n.append(section);
@@ -1366,6 +1373,7 @@ PAGE = r'''<!doctype html>
         $("route").textContent =
           provider === "offline"
             ? "仅摘录原文 · 选择模型可生成回答"
+            : provider === "smart" ? "发送前选择候选模型并确认外发范围"
             : current().name + (current().local ? " · 本机生成" : " · 可能发往云端");
         $("model").title =
           current().name + " · " + (model === "auto" ? "自动选择模型" : model) + " · 点击切换";
@@ -1479,7 +1487,7 @@ PAGE = r'''<!doctype html>
         })[v] || v;
       async function catalog() {
         const data = await api("catalog");
-        providers = [offline, ...data.providers.filter((p) => p.id !== "offline")];
+        providers = [offline, smart, ...data.providers.filter((p) => !["offline", "smart"].includes(p.id))];
       }
       async function choose() {
         idle();
@@ -1508,7 +1516,7 @@ PAGE = r'''<!doctype html>
           ),
           panel = el("div"),
           remember = check(
-            "在此浏览器记住本项目的渠道、模型和推理等级",
+            "在此浏览器记住本项目的运行方式和模型设置",
             !!localStorage.getItem("tf-route-" + s.project),
           );
         function refresh() {
@@ -1529,7 +1537,8 @@ PAGE = r'''<!doctype html>
           const custom = el("input");
           custom.placeholder = "输入服务支持的模型 ID";
           custom.maxLength = 160;
-          if (p.id !== "offline") {
+          const single = !["offline", "smart"].includes(p.id);
+          if (single) {
             m.lastChild.add(new Option("自定义模型…", "custom"));
             if (same && !models.includes(model)) {
               m.lastChild.value = "custom";
@@ -1551,13 +1560,14 @@ PAGE = r'''<!doctype html>
           };
           m.lastChild.onchange();
           const apply = btn(
-            "使用此模型",
+            p.id === "smart" ? "使用跨模型分工" : "使用此模型",
             "check",
             () => {
               const v = custom.hidden ? m.lastChild.value : custom.value.trim();
               if (!v) throw Error("请填写模型 ID");
               if (p.id === "omniroute" && v === "auto") throw Error("请明确选择网关模型");
               provider = p.id;
+              if (provider === "smart") refine = false;
               model = v;
               effort = e.lastChild.value || "auto";
               if (remember.firstChild.checked && provider !== "offline") {
@@ -1580,7 +1590,7 @@ PAGE = r'''<!doctype html>
           );
           apply.disabled = !p.available;
           panel.replaceChildren(el("p", p.note || "", "muted"));
-          if (p.id !== "offline") panel.append(m, custom);
+          if (single) panel.append(m, custom);
           panel.append(e, remember);
           const a = el("a", "连接设置 ↗");
           a.href = "/classic";
@@ -1612,7 +1622,7 @@ PAGE = r'''<!doctype html>
             mode,
           ),
           r = check("本地模型精选原文", refine);
-        m.lastChild.onchange = () => (r.firstChild.disabled = m.lastChild.value === "full");
+        m.lastChild.onchange = () => (r.firstChild.disabled = provider === "smart" || m.lastChild.value === "full");
         m.lastChild.onchange();
         show(
           "上下文与端云协作",
@@ -1621,7 +1631,8 @@ PAGE = r'''<!doctype html>
           r,
           el(
             "p",
-            "精选仅在精简生成且候选足够时使用本地模型，优先较轻的本机 Ollama，其次 FreeToken。需要完整上下文的任务可能自动改用全文。",
+            provider === "smart" ? "跨模型分工按上方范围准备起始材料，不使用单模型精选。"
+              : "精选仅在精简生成且候选足够时使用本地模型，优先较轻的本机 Ollama，其次 FreeToken。需要完整上下文的任务可能自动改用全文。",
             "muted",
           ),
           btn(
@@ -2014,6 +2025,7 @@ PAGE = r'''<!doctype html>
       }
       on("preview", async () => {
         idle();
+        if (provider === "smart") return previewWorkflow(true);
         const p = payload();
         show("预览上下文", el("p", "正在本机检索…"));
         const d = await api("preview", p);
@@ -2068,44 +2080,79 @@ PAGE = r'''<!doctype html>
           if (id === pending) $("stop").disabled = true;
         } else toast("任务已结束或尚未开始，请检查结果。");
       });
-      on("workflow", async () => {
+      on("workflow", () => previewWorkflow(false));
+      async function previewWorkflow(dynamic, ids) {
         idle();
+        const title = dynamic ? "跨模型自动分工" : "自动分工 · 固定角色";
         const settings = el("a", "配置角色、连接与预算，查看任务记录 ↗");
         settings.href = "/classic";
         settings.target = "_blank";
         settings.rel = "noopener";
         if (!promptBox.value.trim()) {
-          show("自动分工", el("p", "先在对话框写下任务，再点自动分工核对材料。程序按角色配置规划、执行与验收，结果写回当前对话。"), settings);
+          show(title, el("p", "先在对话框写下任务，再预览分工与起始材料。确认运行后，结果写回当前对话。"), settings);
           return;
         }
-        const p = payload();
-        show("自动分工", el("p", "正在本机整理材料…"));
-        const d = await api("workflow_preview", p);
-        if (!modal.open || $("heading").textContent !== "自动分工") return;
+        const original = payload(), p = { ...original, smart: dynamic };
+        if (ids) p.smart_ids = ids;
+        const loading = el("p", "正在本机整理材料…");
+        show(title, loading, settings);
+        let d;
+        try {
+          d = await api("workflow_preview", p);
+        } catch (e) {
+          if (!modal.open || !loading.isConnected) return;
+          loading.remove();
+          throw e;
+        }
+        if (!modal.open || !loading.isConnected) return;
+        const choices = el("div"), candidates = dynamic ? d.candidates || [] : [];
+        const selected = () => Array.from(choices.querySelectorAll("input:checked"), i => i.value);
         const start = btn("按此配置运行", "up", async () => {
           idle();
-          if (JSON.stringify(payload()) !== JSON.stringify(p)) throw Error("任务已变化，请重新预览。");
+          if (JSON.stringify(payload()) !== JSON.stringify(original)) throw Error("任务已变化，请重新预览。");
+          if (!d.confirmation || start.disabled) throw Error("请先更新分工预览。");
           modal.close();
-          await submit(d.confirmation);
+          await submit({ ...p, confirmation: d.confirmation });
         });
         start.id = "workflowRun";
-        start.disabled = !!d.meta.over_budget;
+        start.disabled = !!d.meta.over_budget || !d.confirmation;
+        const refresh = btn("更新分工预览", "eye", () => previewWorkflow(true, selected()));
+        refresh.hidden = true;
+        if (dynamic) {
+          choices.append(el("strong", "本轮允许使用的模型"),
+            el("p", "只勾选允许接收本次材料的模型。实际分配随任务变化，可在结果中查看。每轮单独确认。", "muted"));
+          for (const c of candidates) {
+            const row = check(c.label, c.selected);
+            row.firstChild.value = c.id;
+            choices.append(row);
+          }
+          const initial = JSON.stringify(selected());
+          const update = () => {
+            const dirty = JSON.stringify(selected()) !== initial;
+            refresh.hidden = !dirty;
+            refresh.disabled = !selected().length;
+            start.disabled = dirty || refresh.disabled || !!d.meta.over_budget || !d.confirmation;
+            start.hidden = dirty;
+          };
+          choices.onchange = update;
+          update();
+        }
         const materials = el("details");
         materials.append(el("summary", "展开本次任务与起始材料"), el("div", p.text + "\n\n" + d.content, "wrap"));
-        show("自动分工",
-          el("p", d.mode + " · 最多 " + d.max_calls + " 次阶段调用。使用经典控制台的角色策略，独立于对话框的单模型选择和精选开关。实际步骤依任务而定。"),
-          el("div", d.routes.join("\n"), "wrap"), settings,
+        const routes = d.routes.filter(line => !candidates.some(c => line === c.id + " · " + c.label));
+        show(title,
+          el("p", d.mode + " · 最多 " + d.max_calls + " 次阶段调用。" +
+            (dynamic ? "" : "本次使用经典控制台的固定角色配置，独立于对话框的模型选择和精选开关。")),
+          choices, refresh, el("div", routes.join("\n"), "wrap"), settings,
           el("p", (d.local_only ? "按仅本地策略运行。" : "可能向云端或外部工具发送下方材料并产生费用。") +
             "规划和验收可能读取全部起始材料。多次调用的总输入可能更高。任务记录在经典控制台单独保存。"),
           el("p", "起始材料约 " + d.meta.input_tokens + " Token · 全文基准 " + d.meta.original_tokens + " Token"),
           el("div", d.meta.steps.join("\n"), "wrap"),
           materials, d.meta.over_budget ? el("p", "材料超过输入限制，请缩小范围或调整预算。") : start);
-      });
-      on("send", () => submit());
-      async function submit(confirmation) {
+      }
+      on("send", () => provider === "smart" ? previewWorkflow(true) : submit(payload()));
+      async function submit(p) {
         idle();
-        const p = payload();
-        if (confirmation) p.confirmation = confirmation;
         pending = p.request_id = crypto.randomUUID();
         $("stop").disabled = false;
         liveStage.textContent = "处理中…";
@@ -2117,7 +2164,7 @@ PAGE = r'''<!doctype html>
             const stopPolling = watchProgress(p.request_id);
             let d;
             try {
-              d = await api(confirmation ? "workflow_send" : "send", p);
+              d = await api(p.confirmation ? "workflow_send" : "send", p);
             } finally {
               position = readingPosition();
               stopPolling();

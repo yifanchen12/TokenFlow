@@ -68,6 +68,7 @@ class ProjectWorkflow(unittest.TestCase):
         }
         self.calls = []
         self.passed = True
+        self.routes = None
 
     def adapter(self, client, model, messages, **kwargs):
         self.calls.append(model)
@@ -96,10 +97,14 @@ class ProjectWorkflow(unittest.TestCase):
                 ],
                 "acceptance_criteria": ["复核门槛与结论"],
             }
-        elif model == "local":
+            if self.routes:
+                for step, route in zip(output["steps"], self.routes):
+                    step.update(kind="model", route=route)
+        elif model in ("local", "extractor"):
             output = "HANDOFF 9499 80 501 480 300"
         elif model == "executor":
             self.assertIn("HANDOFF", prompt)
+            self.assertNotIn("R17 合成压测记录", prompt)
             output = "暂缓发布，P95 为 480 ms，超过 300 ms。"
         else:
             output = {
@@ -124,6 +129,56 @@ class ProjectWorkflow(unittest.TestCase):
         result = dispatch("workflow_preview", self.args)
         self.assertNotIn("EXCLUDED", result["content"])
         self.args["confirmation"] = result["confirmation"]
+        return result
+
+    def test_smart_two_models_on_one_connection(self):
+        profile = self.config.profile("executor")
+        self.config.save_profile(dict(profile, models=["executor", "extractor"]))
+        original = self.config.settings()
+        self.args["smart"] = True
+        pool = self.preview()["candidates"]
+        ids = {row["label"].split(" · ")[-1]: row["id"] for row in pool}
+        self.args["smart_ids"] = [ids[m] for m in ("planner", "executor", "extractor", "reviewer")]
+        preview = self.preview()
+        self.assertTrue(any("extractor" in row for row in preview["routes"]))
+        self.assertFalse(self.calls)
+        self.routes = [ids["extractor"], ids["executor"]]
+        with patch.object(ConnectionClient, "chat", autospec=True, side_effect=self.adapter):
+            result = dispatch("workflow_send", self.args)
+        self.assertEqual(result["meta"]["workflow_status"], "completed", result["answer"])
+        self.assertEqual(self.calls, ["planner", "extractor", "executor", "reviewer"])
+        self.assertIn("480 ms", result["answer"])
+        self.assertEqual(self.config.settings(), original)
+
+    def test_smart_rejects_deselected_route_before_execution(self):
+        self.args["smart"] = True
+        pool = self.preview()["candidates"]
+        ids = {row["label"].split(" · ")[-1]: row["id"] for row in pool}
+        self.args["smart_ids"] = [ids[m] for m in ("planner", "executor", "reviewer")]
+        self.preview()
+        self.routes = [ids["executor"], ids["local"]]
+        with patch.object(ConnectionClient, "chat", autospec=True, side_effect=self.adapter):
+            result = dispatch("workflow_send", self.args)
+        self.assertEqual(result["meta"]["workflow_status"], "failed")
+        self.assertEqual(self.calls, ["planner"])
+
+    def test_smart_requires_its_own_confirmation(self):
+        self.preview()
+        with patch("studio_workflow.start_task") as start:
+            with self.assertRaises(ValueError):
+                dispatch("workflow_send", dict(self.args, smart=True))
+            start.assert_not_called()
+
+    def test_smart_local_only_filters_external_candidates(self):
+        self.config.save_settings({"collaboration_mode": "local_only"})
+        self.args["smart"] = True
+        preview = self.preview()
+        self.assertTrue(preview["local_only"])
+        self.assertEqual(len(preview["candidates"]), 1)
+        self.assertTrue(preview["candidates"][0]["label"].endswith(" · local"))
+        self.args["smart_ids"] = ["m999999"]
+        with self.assertRaises(ValueError):
+            self.preview()
 
     def test_handoff_and_rejection(self):
         with patch.object(

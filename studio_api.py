@@ -28,7 +28,7 @@ def dispatch(action, data):
 
         return workflow(store, data, preview=action == "workflow_preview")
     if action in ("preview", "send"):
-        if data.get("provider") == "workflow":
+        if data.get("provider") in ("workflow", "smart") or data.get("smart") is True:
             raise ValueError("请通过自动分工预览后再运行")
         from runtime_config import RuntimeConfig
         from studio_chat import chat
