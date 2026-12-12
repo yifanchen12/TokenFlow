@@ -1289,7 +1289,7 @@ PAGE = r'''<!doctype html>
         );
         if (m.meta?.workflow_metrics?.model_count && !m.meta.workflow_metrics.candidate_reused && m.meta.workflow_id)
           tools.append(btn("评价分工", "check", () => rateSteps(m)));
-        if (m.meta?.resume_id && m.meta.resume_args)
+        if (m === s.messages.at(-1) && m.meta?.resume_id && m.meta.resume_args)
           tools.prepend(btn("继续未完成步骤", "up", () => resumeTask(m), "solid"));
         a.append(tools);
         return a;
