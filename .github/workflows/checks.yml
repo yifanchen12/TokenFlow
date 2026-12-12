@@ -23,7 +23,9 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -m unittest discover -p "test_routing*.py"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m unittest test_omniroute_managed
+          python -m unittest test_omniroute_managed test_smart_steps
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/benchmark_routing.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node scripts/test_ui.js
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
