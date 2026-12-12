@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import math
 import re
 
@@ -120,12 +121,19 @@ def candidates(store, snapshot, stage, skipped=()):
         predicted = expected_output(info, model, kind, n, out)
         cost = (rate[0] * n + rate[1] * predicted) / 1e6 if rate else None
         wins, count = info["stats"].get(model, {}).get(kind, (0, 0))
-        # Beta(2,2) prior avoids letting a single result dominate cold-start choices.
-        quality = (wins + 2) / (count + 4)
+        # Limit the weight of automatic acceptance. Explicit feedback is specific to
+        # the type and size of this step. A small optional UCB bonus breaks close ties.
+        size = ledger.input_group(n)
+        liked, rated = info.get("feedback", {}).get((model, kind, size), (0, 0))
+        weight = min(1, 8 / max(1, count))
+        evidence = count * weight + 3 * rated
+        quality = (wins * weight + 3 * liked + 2) / (evidence + 4)
         pressure = max((n + out) / b["tokens"], money / b["money"], max(0, 1 - b["percent"] / 25))
         reason = [ledger.CATEGORIES[kind], "原计划" if preferred else "动态选择"]
         if count:
             reason.append(f"同类通过 {wins}/{count}")
+        if rated:
+            reason.append(f"人工评价 · {size}认可 {liked}/{rated}")
         if rate and not route.get("managed"):
             reason.append(f"{source} · 预计输出 {predicted} Token，约 {cost:.6g} {currency}，预留 {money:.6g}")
         else:
@@ -147,18 +155,25 @@ def candidates(store, snapshot, stage, skipped=()):
                 kind=kind,
                 preferred=preferred,
                 quality=quality,
+                observations=count + rated,
                 pressure=pressure,
                 penalty=warm_penalty,
                 reason=" · ".join(reason),
             )
         )
     high = max((r["expected_cost"] or 0 for r in rows), default=0)
+    explore = policy.get("explore") and strategy in ("quality", "balanced") and len(rows) > 1
+    trials = sum(r["observations"] for r in rows)
     for r in rows:
         deviation = 0 if r["preferred"] else 0.15
         normalized = (
             r["expected_cost"] / high if high and r["rate"] else (0.65 if not r["rate"] and high else 0)
         )
         loss = (1 - r["quality"]) + deviation + 0.5 * r["pressure"] + r["penalty"]
+        if explore and trials:
+            bonus = min(0.12, 0.08 * math.sqrt(math.log1p(trials) / (1 + r["observations"])))
+            loss -= bonus
+            r["reason"] += f" · 探索加分 {bonus:.3f}"
         if strategy == "cost":
             r["score"] = (int(r["rate"] is None), r["expected_cost"] or 0, loss)
         elif strategy == "quality":
@@ -267,27 +282,30 @@ def execute(runner, target, task, content, purpose, model, schema):
     current = next((s for s in runner.run["step_results"] if s["id"] == runner.current_step), None)
     now = stage(store, target, model, purpose, task, content, current and current["instruction"])
     skipped = set()
-    future = runner.route_lookahead if purpose not in ("reviewer", "recheck") else []
     while True:
         runner.check_cancel()
-        snapshot = ledger.snapshot(store, runner.smart_routes, policy)
-        groups = [candidates(store, snapshot, now, skipped)]
-        groups.extend(candidates(store, snapshot, item) for item in future)
-        plan, limited = assignment(groups, snapshot)
-        if limited:
-            runner.run.setdefault("routing_notes", []).append("候选组合较多，已达到搜索上限。")
-        if not plan:
+        with getattr(runner, "allocation", nullcontext()):
+            future = runner.route_lookahead if purpose not in ("reviewer", "recheck") else []
+            snapshot = ledger.snapshot(store, runner.smart_routes, policy)
+            groups = [candidates(store, snapshot, now, skipped)]
+            groups.extend(candidates(store, snapshot, item) for item in future)
+            plan, limited = assignment(groups, snapshot)
             if limited:
-                raise RuntimeError("在搜索上限内未找到可用组合，请缩小候选范围后重试。")
-            raise RuntimeError(
-                "当前候选无法满足阶段额度、报价、上下文或本机负载要求。请检查调度设置和候选范围。"
-            )
-        choice = plan[0]
-        route = runner.smart_routes[choice["id"]]
-        ticket = ledger.reserve(store, policy, choice)
-        if not ticket:
-            skipped.add(choice["target"])
-            continue
+                runner.run.setdefault("routing_notes", []).append("候选组合较多，已达到搜索上限。")
+            if not plan:
+                if limited:
+                    raise RuntimeError("在搜索上限内未找到可用组合，请缩小候选范围后重试。")
+                raise RuntimeError(
+                    "当前候选无法满足阶段额度、报价、上下文或本机负载要求。请检查调度设置和候选范围。"
+                )
+            choice = plan[0]
+            route = runner.smart_routes[choice["id"]]
+            ticket = ledger.reserve(store, policy, choice)
+            if not ticket:
+                skipped.add(choice["target"])
+                continue
+            if hasattr(runner, "allocated"):
+                runner.allocated()
         before = len(runner.run["calls"])
         cause, retry, record = "", 0, {}
         try:

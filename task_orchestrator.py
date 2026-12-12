@@ -482,6 +482,9 @@ class TaskRun:
                     "can_retry": not bool(content or source_path or self.smart_routes)}
         if self.smart_routes:
             self.run["smart_routing"] = True
+            if getattr(store, "workflow_key", None):
+                self.run["workflow_key"] = store.workflow_key
+                self.run["workflow_chat"] = store.workflow_chat
         self.run["budgets"] = {k: self.settings[k] for k in ("max_task_tokens", "context_window_tokens", "output_limits")}
         self.run["source_warnings"] = list(source_warnings or [])
 
@@ -542,6 +545,19 @@ class TaskRun:
             return execute(self, target, task, content, purpose, model, response_schema)
         return self._call_once(target, task, content, purpose, model, response_schema=response_schema)
 
+    def admit_call(self, record, pending=0):
+        if len(self.run["calls"]) >= self.settings["max_calls"]:
+            raise RuntimeError("达到本次模型调用预算；停止继续调用")
+        reserved = record["estimated_input_tokens"] + record["max_output_tokens"]
+        total = self.budget_used() + reserved + pending
+        if total > self.settings["max_task_tokens"]:
+            raise RuntimeError("本次任务 Token 预算不足以启动下一阶段；请调整预算或缩小任务")
+        if self.reserve_review and record["purpose"] not in ("reviewer", "recheck"):
+            review = self.review_reservation(answer_tokens=self.settings["output_limits"]["executor"])
+            if total + review > self.settings["max_task_tokens"]:
+                raise RuntimeError("启动本阶段后将无法预留最终验收预算；请调整预算或缩小任务")
+        self.run["calls"].append(record)
+
     def _call_once(self, target, task, content, purpose, model, *, response_schema=None):
         import tokenflow as tf
         self.check_cancel()
@@ -562,25 +578,17 @@ class TaskRun:
                 model = choose_model(self.store.profile(binding['connection'])['models'], 'code', 'auto')
         if self.mode == "local_only" and (target.startswith("native:") or target_info(target, self.store, self.settings)["location"] != "local"):
             raise RuntimeError("仅本地策略禁止调用云端或原生执行器")
-        if len(self.run["calls"]) >= self.settings["max_calls"]:
-            raise RuntimeError("达到本次模型调用预算；停止继续调用")
         role = "local" if purpose.startswith("local") else "reviewer" if purpose in {"reviewer", "recheck"} else "planner" if purpose == "planner" else "executor"
         max_tokens = self.settings["output_limits"][role]
         estimated = stage_tokens(task, content, target)
         reserved = estimated + max_tokens
         if reserved > self.settings["context_window_tokens"]:
             raise RuntimeError(f"本阶段预估输入 {estimated} + 输出预留 {max_tokens} Token 超过上下文预算；请缩小资料或调整配置")
-        if self.budget_used() + reserved > self.settings["max_task_tokens"]:
-            raise RuntimeError("本次任务 Token 预算不足以启动下一阶段；请调整预算或缩小任务")
-        if self.reserve_review and role != "reviewer":
-            review = self.review_reservation(answer_tokens=self.settings["output_limits"]["executor"])
-            if self.budget_used() + reserved + review > self.settings["max_task_tokens"]:
-                raise RuntimeError("启动本阶段后将无法预留最终验收预算；请调整预算或缩小任务")
         record = {"purpose": purpose, "target": target, "status": "running", "started_at": time.time(),
                   "estimated_input_tokens": estimated, "max_output_tokens": max_tokens, "usage": {},
                   'model': model if model != 'auto' else '',
                   "step_id": self.current_step, **target_info(target, self.store, self.settings)}
-        self.run["calls"].append(record)
+        self.admit_call(record)
         self.flush()
         try:
             if target.startswith("managed:") and self.smart_routes:
@@ -842,6 +850,7 @@ class TaskRun:
             f"候选编号及说明 {json.dumps(choices, ensure_ascii=False)}。"
             "仅原文行列统计可用 statistics，此时 route 为空字符串、无依赖且只读 source。"
             "depends_on 仅引用前序 id。input_scope 为 source 原文、dependencies 依赖产出或 both 两者。"
+            "独立步骤可并行，不添加无关依赖，不为并行而拆分。"
             "尽量只传依赖产出。最后一步须覆盖所有前序步骤并给出完整答案。验收由系统另做。"
             "不要在计划中猜测答案。格式示例 "
             '{"steps":[{"id":"s1","kind":"model","route":"候选编号","instruction":"具体任务",'
@@ -900,6 +909,16 @@ class TaskRun:
         if self.budget_used() + reserved > self.settings["max_task_tokens"]:
             raise RuntimeError("无法预留原文验收的任务 Token 预算")
         return reserved
+
+    def review_forecast(self):
+        """Unstructured reviews receive the whole candidate in addition to the source."""
+        from adaptive_routing import stage
+        audit = stage(self.store, self.settings["roles"]["reviewer"], self.settings["role_models"]["reviewer"],
+                      "reviewer", *self.review_input("", self.content or self.selected_context, self.run["local_statistics"]))
+        if not structured_kind(self.task):
+            for key in ("input", "native"):
+                audit[key] += self.settings["output_limits"]["executor"]
+        return audit
 
     def review(self, answer: str, source: str, stats: dict, *, purpose: str = "reviewer") -> dict:
         issue = numeric_output_issue(self.task, answer)
@@ -1089,10 +1108,7 @@ class TaskRun:
                 from adaptive_routing import stage as estimate_stage
                 from routing_policy import refresh
                 refresh(self.store, self.store.routing_policy, {r["target"] for r in self.smart_routes.values()})
-                audit = estimate_stage(self.store, self.settings["roles"]["reviewer"],
-                                       self.settings["role_models"]["reviewer"], "reviewer",
-                                       *self.review_input("", self.content, stats))
-                self.route_lookahead = [audit]
+                self.route_lookahead = [self.review_forecast()]
             try:
                 context = self.content if self.evaluation_mode or self.api_dispatch else self.select_context()
             except (OSError, sqlite3.Error):
@@ -1130,12 +1146,20 @@ class TaskRun:
             if self.resume_state.get("candidate"):
                 self.run["routing"] = "review_retry"
                 self.run["acceptance_criteria"] = self.resume_state["criteria"]
+                if self.smart_routes and self.resume_state["plan"]:
+                    self.run["plan"] = self.resume_state["plan"]
+                    self.run["step_results"] = [
+                        dict(step, reused=True, duration_ms=0, reused_from=self.run["recovery"]["previous_run"])
+                        for step in self.resume_state["completed"]
+                    ]
                 answer = self.resume_state["candidate"]
                 self.stage("resume", "复用未完成验收的候选，仅重新核对原文")
             elif simple and not self.resume_state.get("plan"):
                 self.run["routing"] = self.evaluation_mode or "direct"
                 self.run["acceptance_criteria"] = ["完成用户要求的单步任务", "依据资料回答，不捏造事实并保留关键数值"]
                 self.stage("planning", "原文对照：不做选取和规划" if self.evaluation_mode else "明确的单步任务直接执行；保留独立验收", "skipped")
+                if self.smart_routes:
+                    self.route_lookahead = [self.review_forecast()]
                 answer = self.role_call("executor", self.task, context)
                 self.stage("execute", "单步任务执行完成，省去规划与额外摘要调用")
             else:
@@ -1184,7 +1208,7 @@ class TaskRun:
                 reused = {r["id"]: r for r in self.resume_state.get("completed", [])}
                 minimum = 0
                 estimated_results = []
-                upcoming = []
+                upcoming = {}
                 for step in steps:
                     inputs = step_input(step, context, estimated_results)
                     estimated_results.append({"id": step["id"], "status": "completed",
@@ -1197,8 +1221,8 @@ class TaskRun:
                         target = self.smart_routes[step["route"]]["target"]
                     instruction = self.step_instruction(step, step is steps[-1])
                     if self.smart_routes:
-                        upcoming.append(estimate_stage(self.store, target, self.smart_routes[step["route"]]["model"],
-                                                       "model_step", instruction, inputs, step["instruction"]))
+                        upcoming[step["id"]] = estimate_stage(self.store, target, self.smart_routes[step["route"]]["model"],
+                                                              "model_step", instruction, inputs, step["instruction"])
                     minimum += stage_tokens(instruction, inputs, target) + self.settings["output_limits"][role]
                 if self.budget_used() + minimum + self.review_reservation(self.settings["output_limits"]["executor"]) > self.settings["max_task_tokens"]:
                     raise RuntimeError("计划执行与最终验收超过剩余 Token 预算")
@@ -1214,68 +1238,67 @@ class TaskRun:
                         current["route_label"] = self.smart_routes[step["route"]]["label"]
                     if step["id"] in reused:
                         previous = reused[step["id"]]
-                        current.update({k: previous[k] for k in ("target", "location", "name") if k in previous})
+                        current.update({k: previous[k] for k in ("target", "location", "name", "route_label", "actual_route") if k in previous})
                         current.update(status="completed", output=previous["output"], reused=True, duration_ms=0,
                                        reused_from=self.run["recovery"]["previous_run"])
                     self.run["step_results"].append(current)
                 if any(step["kind"] == "harness" for step in steps):
                     self.run["can_retry"] = False
                 self.stage("planning", f"已规划 {len(steps)} 个子任务，验证执行器和调用预算")
-                outputs = []
-                for index, step in enumerate(steps):
-                    self.check_cancel()
-                    current = self.run["step_results"][index]
-                    if current.get("reused"):
-                        outputs.append(current["output"])
-                        self.run["partial_result"] = current["output"]
-                        self.stage("resume", f"复用已完成的只读步骤 {step['id']}，不重复模型调用")
-                        continue
-                    self.current_step = step["id"]
-                    current.update(status="running", started_at=time.time())
-                    self.stage("execute", f"正在执行 {index + 1}/{len(steps)}：{step['instruction']}", "running")
-                    current_stage = self.run["stages"][-1]
-                    inputs = step_input(step, context, self.run["step_results"])
-                    instruction = self.step_instruction(step, index == len(steps) - 1)
-                    current["input_characters"] = len(inputs)
-                    if len(inputs) > 300000:
-                        raise RuntimeError("步骤上下文超过 30 万字符，停止继续扩张")
-                    if step["kind"] == "statistics":
-                        output = json.dumps(stats, ensure_ascii=False)
-                    elif step["kind"] == "local_model":
-                        try:
-                            output = self.call(local_target, instruction, inputs, "local_step", self.preparation_model)
-                        except (ProviderError, RuntimeError):
-                            self.check_cancel()
-                            remaining = sum(s["kind"] != "statistics" for s in steps[index + 1:])
-                            target = self.settings["roles"]["executor"]
-                            attempted = self.run["calls"][-1] if self.run["calls"] else {}
-                            if self.mode != "hybrid" or target == local_target or target_info(target, self.store, self.settings)["location"] == "local" or len(self.run["calls"]) + remaining + 2 > self.settings["max_calls"] or attempted.get("purpose") != "local_step" or attempted.get("step_id") != step["id"] or attempted.get("status") != "failed":
-                                raise
-                            upgrade_input = stage_tokens(instruction, inputs, target)
-                            upgrade_output = self.settings["output_limits"]["executor"]
-                            if upgrade_input + upgrade_output > self.settings["context_window_tokens"] or self.budget_used() + upgrade_input + upgrade_output + self.review_reservation(upgrade_output) > self.settings["max_task_tokens"]:
-                                raise
-                            upgrade = {"step_id": step["id"], "from": local_target, "to": target, "reason": "端侧步骤未完成；在预算内交给复杂执行器一次"}
-                            self.run["upgrades"].append(upgrade)
-                            current["upgrade"] = upgrade
-                            current.update(target_info(target, self.store, self.settings))
-                            self.stage("upgrade", upgrade["reason"])
-                            output = self.role_call("executor", instruction, inputs, purpose="upgrade")
-                    elif step["kind"] == "harness":
-                        output = self.call("native:" + step["harness"], instruction, inputs, "harness_step")
-                    elif "route" in step:
-                        route = self.smart_routes[step["route"]]
-                        upcoming.pop(0)
-                        self.route_lookahead = [*upcoming, audit]
-                        output = self.call(route["target"], instruction, inputs, "model_step", route["model"])
-                    else:
-                        output = self.role_call("executor", instruction, inputs)
-                    outputs.append(output)
-                    current.update(status="completed", output=output, duration_ms=round((time.time() - current["started_at"]) * 1000))
-                    self.run["partial_result"] = output
-                    current_stage.update(status="completed", detail=f"已完成 {index + 1}/{len(steps)}：{step['instruction']}")
-                    self.flush()
-                answer = outputs[-1]
+                if self.smart_routes:
+                    from smart_steps import execute_plan
+                    answer = execute_plan(self, context, upcoming, self.review_forecast())
+                else:
+                    outputs = []
+                    for index, step in enumerate(steps):
+                        self.check_cancel()
+                        current = self.run["step_results"][index]
+                        if current.get("reused"):
+                            outputs.append(current["output"])
+                            self.run["partial_result"] = current["output"]
+                            self.stage("resume", f"复用已完成的只读步骤 {step['id']}，不重复模型调用")
+                            continue
+                        self.current_step = step["id"]
+                        current.update(status="running", started_at=time.time())
+                        self.stage("execute", f"正在执行 {index + 1}/{len(steps)}：{step['instruction']}", "running")
+                        current_stage = self.run["stages"][-1]
+                        inputs = step_input(step, context, self.run["step_results"])
+                        instruction = self.step_instruction(step, index == len(steps) - 1)
+                        current["input_characters"] = len(inputs)
+                        if len(inputs) > 300000:
+                            raise RuntimeError("步骤上下文超过 30 万字符，停止继续扩张")
+                        if step["kind"] == "statistics":
+                            output = json.dumps(stats, ensure_ascii=False)
+                        elif step["kind"] == "local_model":
+                            try:
+                                output = self.call(local_target, instruction, inputs, "local_step", self.preparation_model)
+                            except (ProviderError, RuntimeError):
+                                self.check_cancel()
+                                remaining = sum(s["kind"] != "statistics" for s in steps[index + 1:])
+                                target = self.settings["roles"]["executor"]
+                                attempted = self.run["calls"][-1] if self.run["calls"] else {}
+                                if self.mode != "hybrid" or target == local_target or target_info(target, self.store, self.settings)["location"] == "local" or len(self.run["calls"]) + remaining + 2 > self.settings["max_calls"] or attempted.get("purpose") != "local_step" or attempted.get("step_id") != step["id"] or attempted.get("status") != "failed":
+                                    raise
+                                upgrade_input = stage_tokens(instruction, inputs, target)
+                                upgrade_output = self.settings["output_limits"]["executor"]
+                                if upgrade_input + upgrade_output > self.settings["context_window_tokens"] or self.budget_used() + upgrade_input + upgrade_output + self.review_reservation(upgrade_output) > self.settings["max_task_tokens"]:
+                                    raise
+                                upgrade = {"step_id": step["id"], "from": local_target, "to": target, "reason": "端侧步骤未完成；在预算内交给复杂执行器一次"}
+                                self.run["upgrades"].append(upgrade)
+                                current["upgrade"] = upgrade
+                                current.update(target_info(target, self.store, self.settings))
+                                self.stage("upgrade", upgrade["reason"])
+                                output = self.role_call("executor", instruction, inputs, purpose="upgrade")
+                        elif step["kind"] == "harness":
+                            output = self.call("native:" + step["harness"], instruction, inputs, "harness_step")
+                        else:
+                            output = self.role_call("executor", instruction, inputs)
+                        outputs.append(output)
+                        current.update(status="completed", output=output, duration_ms=round((time.time() - current["started_at"]) * 1000))
+                        self.run["partial_result"] = output
+                        current_stage.update(status="completed", detail=f"已完成 {index + 1}/{len(steps)}：{step['instruction']}")
+                        self.flush()
+                    answer = outputs[-1]
             self.current_step = ""
             self.run["result"] = answer
             self.run["candidates"] = [{"purpose": "executor", "answer": answer}]
@@ -1340,11 +1363,15 @@ class TaskRun:
                                                            if self.run["metrics"]["usage_complete"] else None)
             if self.smart_routes:
                 priced = [c for c in calls if "estimated_cost" in c]
+                recovery = self.run.get("recovery", {})
                 self.run["metrics"].update(
                     estimated_cost=sum(c["estimated_cost"] for c in priced) if priced else None,
                     currency=self.store.routing_policy["currency"], priced_calls=len(priced),
                     model_count=len({(c["target"], c["model"]) for c in calls if c["status"] == "completed"}),
                     retry_count=sum(bool(c.get("retry_note")) for c in calls),
+                    parallel_batches=len(self.run.get("parallel_batches", [])),
+                    reused_steps=len(recovery.get("reused_steps", [])),
+                    candidate_reused=bool(recovery.get("candidate_reused")),
                 )
             for purpose in dict.fromkeys(c["purpose"] for c in calls):
                 group = [c for c in calls if c["purpose"] == purpose]
@@ -1405,6 +1432,7 @@ def _start_task(data: dict, store: RuntimeConfig | None = None, *, resume: dict 
         fingerprint_data["collaboration_mode"] = mode
     if getattr(store, "smart_routes", {}):
         fingerprint_data["smart_routes"] = store.smart_routes
+        fingerprint_data["workflow_key"] = getattr(store, "workflow_key", "")
     if warnings:
         fingerprint_data["source_warnings"] = warnings
     if resume:
@@ -1419,7 +1447,20 @@ def _start_task(data: dict, store: RuntimeConfig | None = None, *, resume: dict 
         runner = TaskRun(store, task, content, source_name=os.path.basename(str(data.get("path") or data.get("source_name") or "任务资料")),
                           source_path=str(data.get("path") or ""), source_warnings=warnings, collaboration_mode=mode,
                           document_store=document_store)
-        if resume:
+        if resume and runner.smart_routes:
+            from smart_steps import checkpoint
+            if not resume.get("workflow_key") or resume["workflow_key"] != runner.run.get("workflow_key"):
+                raise ValueError("任务恢复范围已变化，请重新预览")
+            runner.resume_state = checkpoint(resume)
+            if not runner.resume_state:
+                raise ValueError("未找到可安全复用的步骤，请重新预览")
+            runner.run["recovery"] = {
+                "previous_run": resume["id"],
+                "reused_steps": [r["id"] for r in runner.resume_state["completed"]],
+                "candidate_reused": bool(runner.resume_state.get("candidate")),
+                "note": "仅复用已确认的只读产出，本次用量只统计新调用",
+            }
+        elif resume:
             completed = []
             for step in resume.get("step_results", []):
                 if step.get("status") != "completed" or not isinstance(step.get("output"), str) or not step["output"].strip():

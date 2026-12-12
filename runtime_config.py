@@ -223,6 +223,10 @@ class RuntimeConfig:
                 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS runs_live_updated ON runs(updated DESC,id DESC)
                     WHERE json_extract(data,'$.status') IN ('queued','running','cancelling');
+                CREATE INDEX IF NOT EXISTS runs_checkpoints ON runs(json_extract(data,'$.workflow_key'),updated DESC)
+                    WHERE json_extract(data,'$.workflow_key') IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS runs_usage ON runs(updated DESC)
+                    WHERE json_type(data,'$.metrics.model_count') IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS task_requests(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, run_id TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS savings(
                     id TEXT PRIMARY KEY, source TEXT NOT NULL, created REAL NOT NULL, status TEXT NOT NULL,

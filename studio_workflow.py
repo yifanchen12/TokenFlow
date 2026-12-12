@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 from runtime_config import RuntimeConfig
 from runtime_ownership import LIVE_STATES
+from smart_steps import checkpoint
 from studio_chat import chat, check, report
 from task_orchestrator import cancel_task, remote_api_target, start_task
 import routing_policy as routing
@@ -132,21 +133,97 @@ class Workflow:
             self.config, self.candidates = smart_config(self.config, data.get("smart_ids"))
         self.policy = self.config.public()
         self.data = data
+        self.scope = data.get("chat") or ""
+        self.previous_id = ""
+        self.resume = None
+        self.inputs = dict(mode="full" if data.get("mode") == "full" else "compact",
+                           files=data.get("files") or [], no_files=data.get("no_files") is True,
+                           no_memory=data.get("no_memory") is True,
+                           template=data.get("template") or "")
 
-    def digest(self, question, content):
+    def retry_history(self, messages, question):
+        # Exclude only trailing failed attempts at this question. Studio creates
+        # a chat ID *after* the first send, so its original scope was empty.
+        end = len(messages)
+        while end >= 2:
+            user, assistant = messages[end - 2:end]
+            meta = assistant.get("meta", {})
+            if (user["role"] != "user" or user["content"] != question or assistant["role"] != "assistant"
+                    or not meta.get("resume_id") or meta.get("workflow_status") == "completed"):
+                break
+            end -= 2
+        if end == 0 and messages:
+            self.scope = ""
+        if end < len(messages):
+            self.previous_id = messages[-1]["meta"]["resume_id"]
+        return messages[:end]
+
+    def digest(self, question, content, *, recovery=False):
+        policy = getattr(self.config, "routing_policy", None)
+        if recovery and policy:
+            # A top-up affects the next authorization but leaves saved work
+            # intact. The first settings save also materializes default rows.
+            # Provider identities stay bound by the full public configuration.
+            policy = dict(policy, channels={
+                k: {name: value for name, value in entry.items() if name != "revision"}
+                for k, entry in policy["channels"].items()
+                if entry.get("source") != "off" or entry.get("rates")
+            })
         snapshot = [
             self.data["project"],
-            self.data.get("chat") or "",
+            self.scope,
             question,
             content,
             self.policy,
             getattr(self.config, "smart_routes", None),
-            getattr(self.config, "routing_policy", None),
+            policy,
+            self.inputs,
         ]
         return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
+    def prepare(self, question, content):
+        key = self.digest(question, content)
+        requested = self.data.get("resume_id")
+        if self.candidates:
+            self.config.workflow_key = self.digest(question, content, recovery=True)
+            self.config.workflow_chat = self.data.get("chat") or ""
+            # Studio creates the chat ID after the first answer. A saved failure
+            # must be the tail of *this* chat, never another blank first turn.
+            # Interrupted or cancelled submissions may have no message at all.
+            with self.config.connect() as db:
+                row = db.execute(
+                    """SELECT id FROM runs WHERE json_extract(data,'$.workflow_key')=?
+                       AND (id=? OR (json_extract(data,'$.workflow_chat')=?
+                                     AND json_extract(data,'$.status') NOT IN ('failed','needs_review')))
+                       ORDER BY updated DESC LIMIT 1""",
+                    (self.config.workflow_key, self.previous_id, self.config.workflow_chat),
+                ).fetchone()
+            if row:
+                previous = self.config.runs(row["id"])
+                if previous["status"] in LIVE_STATES:
+                    raise ValueError("同一任务尚未结束，请等待停止或完成后重新预览。")
+                if (previous["status"] in ("cancelled", "interrupted") and not previous["calls"]
+                        and not checkpoint(previous) and previous.get("recovery")):
+                    # A queued retry stopped before it could publish any progress.
+                    # Preserve its original checkpoint only if it still exists.
+                    try:
+                        prior = self.config.runs(previous["recovery"]["previous_run"])
+                    except ValueError:
+                        prior = {}
+                    if prior.get("workflow_key") == self.config.workflow_key:
+                        previous = prior
+                if self.data.get("restart") is not True and checkpoint(previous):
+                    self.resume = previous
+        if requested and (not self.resume or requested not in (self.resume["id"], self.previous_id)):
+            raise ValueError("原任务记录、上下文或调度设置已变化，不能续跑。请从头重新预览。")
+        # Bind the exact checkpoint, including outputs a later model may see.
+        bound = [key, self.data.get("chat") or "", self.data.get("restart") is True]
+        if self.resume:
+            bound.extend([self.resume["id"], checkpoint(self.resume)])
+        return hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()
+
     def execute(self, question, content, meta, event):
-        if self.data.get("confirmation") != self.digest(question, content):
+        if self.data.get("confirmation") != self.prepare(question, content):
             raise ValueError("任务、资料或角色配置已变化，请重新预览自动分工。")
         check(event)
         ticket = start_task(
@@ -157,6 +234,7 @@ class Workflow:
                 "request_id": self.data["request_id"],
             },
             store=self.config,
+            resume=self.resume,
         )
         if ticket.get("reused"):
             raise ValueError("这次任务已提交，请在经典控制台查看原任务。")
@@ -178,6 +256,9 @@ class Workflow:
         finally:
             if event.is_set():
                 cancel_task(identity, self.config)
+        if checkpoint(record):
+            meta.update(resume_id=identity,
+                        resume_args=dict(self.inputs, smart_ids=list(self.config.smart_routes)))
         return outcome(record, meta)
 
 
@@ -223,15 +304,27 @@ def outcome(record, meta):
                 "priced_calls",
                 "model_count",
                 "retry_count",
+                "parallel_batches",
+                "reused_steps",
+                "candidate_reused",
             )
             if k in metrics
         },
     )
+    if recovery := record.get("recovery"):
+        steps = "、".join(recovery["reused_steps"])
+        note = "候选答案，仅重新验收" if recovery["candidate_reused"] else "计划" + (f"及步骤 {steps}" if steps else "")
+        meta["steps"].append("断点续跑 · 复用" + note)
+    for group in record.get("parallel_batches", []):
+        meta["steps"].append("并行处理 · " + "、".join(group))
     meta["steps"].extend(call_lines(record))
     for note in record.get("routing_notes", []):
         meta["steps"].append(note)
     meta["workflow_steps"] = [
         {
+            "id": step["id"],
+            "depends_on": step["depends_on"],
+            "reused": bool(step.get("reused")),
             "instruction": str(step.get("instruction", ""))[:300],
             "route_label": str(step.get("route_label", ""))[:300],
             "output": str(step.get("output", ""))[:1200],
@@ -255,6 +348,8 @@ def outcome(record, meta):
         meta["steps"].append(reason)
     if accepted:
         return record["result"]
+    if meta.get("resume_id"):
+        return f"自动分工 · {label}。本轮没有通过验收的答案。{reason}\n已保留断点，可重新预览并确认续跑。"
     return f"自动分工 · {label}。本轮没有通过验收的答案。{reason}\n请在经典控制台的任务记录中检查阶段详情。"
 
 
@@ -267,15 +362,29 @@ def dispatch(store, data, preview):
     args = dict(data, provider="workflow", model="auto", effort="auto", refine=False)
     response = chat(store, args, preview=preview, generate=workflow, limit=limit)
     if preview:
+        confirmation = workflow.prepare(data["text"].strip(), response["content"])
         rows = routes(policy)
         if workflow.candidates:
             from adaptive_routing import preview_routes
             response["routing_notes"] = preview_routes(workflow.config, workflow.candidates, response["meta"]["input_tokens"])
+            if workflow.resume:
+                saved = checkpoint(workflow.resume)
+                response["resume_id"] = workflow.resume["id"]
+                steps = "、".join(s["id"] for s in saved["completed"])
+                note = "候选答案，仅重新验收" if saved.get("candidate") else "计划" + (f"及步骤 {steps}" if steps else "")
+                response["routing_notes"].insert(0, "断点续跑 · 将复用" + note + "。下方可查看复用内容，未完成的调用可能已产生费用。")
+                visible = dict(验收标准=saved["criteria"])
+                if saved.get("candidate"):
+                    visible["待验收候选"] = saved["candidate"]
+                else:
+                    visible["计划"] = saved["plan"]
+                    visible["已完成产出"] = {s["id"]: s["output"] for s in saved["completed"]}
+                response["content"] += "\n\n将复用的上次任务内容\n" + json.dumps(visible, ensure_ascii=False, indent=2)
             rows = [rows[0], rows[2].replace("执行", "单步默认", 1), rows[3]]
             rows = ["首选" + row for row in rows]
             rows.extend(f"{k} · {v['label']}" for k, v in workflow.config.smart_routes.items())
         response.update(
-            confirmation=workflow.digest(data["text"].strip(), response["content"]),
+            confirmation=confirmation,
             routes=rows,
             candidates=workflow.candidates,
             mode=MODES[policy["collaboration_mode"]],
