@@ -19,6 +19,7 @@ from document_parser import MAX_FILE_BYTES, SUPPORTED_EXTENSIONS, parse_document
 from tokenflow_store import _db_path
 
 MAX_BACKUP = 64 * 1024 * 1024
+MAX_MEMORIES = 40
 
 
 def _id():
@@ -36,6 +37,14 @@ def _name(value):
     if not value or any(c in value for c in "/\\:\r\n") or value in (".", ".."):
         raise ValueError("请使用有效名称")
     return value
+
+
+def _memory(value):
+    text = _string(value.get("text"), 500).strip()
+    pinned = value.get("pinned")
+    if not text or type(pinned) is not bool:
+        raise ValueError("请填写 1 至 500 字的项目记忆，并选择是否固定")
+    return text, pinned
 
 
 def _decode(data, limit):
@@ -71,6 +80,10 @@ class StudioStore:
                 CREATE TABLE IF NOT EXISTS snapshot_settings(id INTEGER PRIMARY KEY, enabled INTEGER, error TEXT);
                 INSERT OR IGNORE INTO snapshot_settings VALUES (1,0,'');
                 CREATE TABLE IF NOT EXISTS preferences(project TEXT PRIMARY KEY REFERENCES projects(id),instructions TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS memories(
+                    id TEXT PRIMARY KEY,project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    text TEXT NOT NULL,pinned INTEGER NOT NULL,UNIQUE(project,text)
+                );
                 CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,project TEXT REFERENCES projects(id),title TEXT,updated INTEGER);
                 CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY,chat TEXT REFERENCES chats(id),role TEXT,content TEXT,meta TEXT);
                 CREATE INDEX IF NOT EXISTS conversation ON messages(chat,seq);
@@ -147,6 +160,42 @@ class StudioStore:
         row = db.execute("SELECT instructions FROM preferences WHERE project=?", (project,)).fetchone()
         return row[0] if row else ""
 
+    @staticmethod
+    def _memories(db, project):
+        return [
+            {"id": key, "text": text, "pinned": bool(pinned)}
+            for key, text, pinned in db.execute(
+                "SELECT id,text,pinned FROM memories WHERE project=? ORDER BY pinned DESC,rowid DESC",
+                (project,),
+            )
+        ]
+
+    def _edit_memory(self, db, project, action, data):
+        if not data.get("project"):
+            raise ValueError("请先选择项目")
+        rows = self._memories(db, project)
+        key = data.get("id")
+        if "id" in data and not any(m["id"] == key for m in rows):
+            raise ValueError("项目记忆已变更，请刷新")
+        if action == "memory_delete":
+            if not key or data.get("confirm") is not True:
+                raise ValueError("请先选择并确认删除项目记忆")
+            db.execute("DELETE FROM memories WHERE id=? AND project=?", (key, project))
+        else:
+            text, pinned = _memory(data)
+            if any(m["id"] != key and m["text"] == text for m in rows):
+                raise ValueError("此内容已在项目记忆中")
+            if key:
+                db.execute(
+                    "UPDATE memories SET text=?,pinned=? WHERE id=? AND project=?",
+                    (text, pinned, key, project),
+                )
+            elif len(rows) < MAX_MEMORIES:
+                db.execute("INSERT INTO memories VALUES (?,?,?,?)", (_id(), project, text, pinned))
+            else:
+                raise ValueError(f"每个项目最多保存 {MAX_MEMORIES} 条记忆")
+        return {"memories": self._memories(db, project)}
+
     def dispatch(self, action, data):
         project = data.get("project") or "default"
         chat = data.get("chat") or ""
@@ -159,7 +208,9 @@ class StudioStore:
             raw = _decode(data.get("data"), MAX_FILE_BYTES)
             allow = data.get("allow_ocr", True)
             text, style = _extract(name, raw, allow is True)
-        with self.db(action in ("project", "upload", "remove", "instructions", "rename", "delete")) as db:
+        writes = ("project", "upload", "remove", "instructions", "rename", "delete",
+                  "memory_save", "memory_delete")
+        with self.db(action in writes) as db:
             if action == "project":
                 key = _id()
                 db.execute("INSERT INTO projects VALUES (?,?)", (key, _name(data.get("name"))))
@@ -171,6 +222,8 @@ class StudioStore:
             if action == "search":
                 return self._search(db, _string(data.get("query"), 512), data.get("project"))
             self._require(db.execute("SELECT id FROM projects WHERE id=?", (project,)).fetchone())
+            if action in ("memory_save", "memory_delete"):
+                return self._edit_memory(db, project, action, data)
             if action in ("rename", "delete"):
                 if not data.get("project") or ("chat" in data and not chat):
                     raise ValueError("请明确选择项目或对话")
@@ -227,6 +280,7 @@ class StudioStore:
                 return {
                     "projects": projects,
                     "instructions": self._instructions(db, project),
+                    "memories": self._memories(db, project),
                     "chats": chats,
                     "files": files,
                     "messages": self._messages(db, chat),
@@ -264,9 +318,10 @@ class StudioStore:
         hits = []
         if not terms:
             return {"hits": []}
-        sql = """SELECT id project,NULL chat,NULL file,name title,'' text FROM projects
-                 UNION ALL SELECT project,NULL,id,name,text FROM files
-                 UNION ALL SELECT project,c.id,NULL,title,content FROM chats c JOIN messages m ON m.chat=c.id"""
+        sql = """SELECT id project,NULL chat,NULL file,name title,'' text,NULL memory FROM projects
+                 UNION ALL SELECT project,NULL,NULL,'项目记忆',text,id FROM memories
+                 UNION ALL SELECT project,NULL,id,name,text,NULL FROM files
+                 UNION ALL SELECT project,c.id,NULL,title,content,NULL FROM chats c JOIN messages m ON m.chat=c.id"""
         for row in db.execute(
             "SELECT * FROM (" + sql + ") WHERE ?='' OR project=?", (project or "", project or "")
         ):
@@ -286,6 +341,8 @@ class StudioStore:
               SELECT project,length(raw)+length(CAST(text AS BLOB)) bytes FROM files
               UNION ALL
               SELECT project,length(CAST(content AS BLOB)) FROM messages JOIN chats ON messages.chat=chats.id
+              UNION ALL
+              SELECT project,length(CAST(text AS BLOB)) FROM memories
             ) WHERE ?='' OR project=?
         """,
             (project or "", project or ""),
@@ -319,6 +376,7 @@ class StudioStore:
                         "chats": chats,
                         "files": files,
                         "instructions": self._instructions(db, p),
+                        "memories": self._memories(db, p),
                     }
                 )
             if not projects:
@@ -444,6 +502,18 @@ class StudioStore:
                         "INSERT INTO preferences VALUES (?,?)",
                         (project, _string(p.get("instructions", ""), 4000)),
                     )
+                    memories = p.get("memories", [])
+                    if not isinstance(memories, list) or len(memories) > MAX_MEMORIES:
+                        raise ValueError("项目记忆格式错误或超过上限")
+                    seen_text = set()
+                    for memory in reversed(memories):
+                        if not isinstance(memory, dict):
+                            raise TypeError("项目记忆格式错误")
+                        text, pinned = _memory(memory)
+                        if text in seen_text:
+                            raise ValueError("项目记忆重复")
+                        seen_text.add(text)
+                        db.execute("INSERT INTO memories VALUES (?,?,?,?)", (_id(), project, text, pinned))
                     for f in p["files"]:
                         old = _string(f["id"], 32)
                         if not re.fullmatch("[a-f0-9]{32}", old) or Path(
