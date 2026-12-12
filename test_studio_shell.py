@@ -21,6 +21,30 @@ class DesktopTest(unittest.TestCase):
         self.store = RuntimeConfig(Path(root.name) / "settings.db")
         self.server = SimpleNamespace(server_address=("127.0.0.1", 4321), server_port=4321, shutdown=Mock())
 
+    def test_windows_command_discovery_never_launches_a_shell(self):
+        import tokenflow
+
+        root = self.store.path.parent
+        first = root / "CLI tools"
+        first.mkdir()
+        (first / "codex.ps1").touch()
+        (first / "codex.cmd").touch()
+        (root / "codex.exe").touch()
+        native = first / "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x64/bin/codex.exe"
+        native.parent.mkdir(parents=True)
+        with (
+            patch("os.get_exec_path", return_value=["", ".", f'"{first}"', str(root)]),
+            patch("shutil.which", return_value="pwsh"),
+            patch("subprocess.run", side_effect=AssertionError("unexpected shell lookup")),
+        ):
+            self.assertIsNone(tokenflow._windows_harness("claude"))
+            self.assertEqual(tokenflow._windows_harness("codex")[-2:], ["-File", str(first / "codex.ps1")])
+            native.touch()
+            self.assertEqual(tokenflow._windows_harness("codex"), [str(native)])
+            (first / "codex.exe").touch()
+            self.assertEqual(tokenflow._windows_harness("codex"), [str(first / "codex.exe")])
+            self.assertIsNone(tokenflow._resolve_harness_command("unknown"))
+
     def test_not_available_to_non_loopback_service(self):
         self.server.server_address = ("0.0.0.0", 4321)
         with shell.desktop_service(self.server, self.store):

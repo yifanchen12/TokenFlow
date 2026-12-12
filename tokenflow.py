@@ -270,39 +270,39 @@ def _valid_model(model: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9._:/+-]{1,80}", model))
 
 
+def _windows_harness(harness: str) -> list[str] | None:
+    """Check installed commands without starting a PowerShell process for each preview."""
+    for directory in os.get_exec_path():
+        folder = Path(directory.strip('"'))
+        if not folder.is_absolute():
+            continue
+        for suffix in (".exe", ".com", ".ps1", ".cmd", ".bat"):
+            source = folder / (harness + suffix)
+            if not source.is_file():
+                continue
+            if suffix != ".ps1":
+                return [str(source)]
+            if harness == "codex":
+                package = folder / "node_modules" / "@openai" / "codex"
+                native = next(package.glob("node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe"), None)
+                if native and native.is_file():
+                    return [str(native)]
+            if harness == "dsh":
+                node, script = folder / "node.exe", folder / "node_modules/@deepseek-ai/dsh/lib/bin.js"
+                if node.is_file() and script.is_file():
+                    return [str(node), str(script)]
+            powershell = shutil.which("pwsh") or shutil.which("powershell")
+            if powershell:
+                return [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(source)]
+    return None
+
+
 def _resolve_harness_command(harness: str) -> list[str] | None:
     """Resolve PowerShell wrappers without passing user input to a shell."""
     if harness not in HARNESS_NAMES:
         return None
     if os.name == "nt":
-        powershell = shutil.which("pwsh") or shutil.which("powershell")
-        if powershell:
-            lookup = subprocess.run(
-                [
-                    powershell,
-                    "-NoProfile",
-                    "-Command",
-                    f"(Get-Command {harness} -ErrorAction SilentlyContinue).Source",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            source = lookup.stdout.strip()
-            if source:
-                if source.lower().endswith(".ps1"):
-                    folder = Path(source).parent
-                    if harness == "codex":
-                        native = next((folder / "node_modules" / "@openai" / "codex").glob("node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe"), None)
-                        if native:
-                            return [str(native)]
-                    if harness == "dsh":
-                        node, script = folder / "node.exe", folder / "node_modules/@deepseek-ai/dsh/lib/bin.js"
-                        if node.exists() and script.exists():
-                            return [str(node), str(script)]
-                    return [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", source]
-                return [source]
+        return _windows_harness(harness)
     executable = shutil.which(harness)
     return [executable] if executable else None
 
