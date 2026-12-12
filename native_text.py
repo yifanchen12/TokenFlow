@@ -92,6 +92,13 @@ def parse_events(output: str, *, failed=False, truncated=False) -> dict:
                     messages.append(item['text'])
                 else:
                     invalid = True
+        elif kind == 'turn.failed':
+            error = event.get('error')
+            if isinstance(error, dict) and (error.get("code") in ("usage_limit_reached", "insufficient_quota")
+                    or re.search(r"you.ve hit your usage limit|usage limit reached|exceeded your current quota",
+                                 str(error.get("message", ""))[:400], re.I)):
+                result["quota_exhausted"] = True
+            invalid = True
         elif kind != 'thread.started':
             # Unknown events, errors, and failed turns cannot attest text-only completion.
             invalid = True

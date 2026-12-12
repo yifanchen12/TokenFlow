@@ -188,6 +188,82 @@ const { chromium } = require("playwright-core"),
         },
       }),
     );
+    // Verify the actual loopback settings API using a disposable, provider-free config.
+    await click("#routing");
+    await p.locator(".routing select").first().selectOption("quality");
+    await txt("保存设置");
+    await p.getByText("调度设置已保存。").waitFor();
+    await click("#close");
+    await click("#routing");
+    await p.waitForSelector(".routing select");
+    assert.equal(await p.locator(".routing select").first().inputValue(), "quality");
+    await click("#close");
+    let routingData = {
+      strategy: "balanced", currency: "USD", failover: true, allow_managed: false,
+      channels: [
+        { id: "a", name: "模型网关", source: "off", quota: 7000, remaining: 5800,
+          note: "尚未同步", models: [{id: "model-1", input: null, output: null, stats: "写作通过 5 次", note: "服务价格未知"}] },
+        { id: "native:codex", name: "Codex CLI", source: "off", quota: null, remaining: null,
+          models: [{id: "demo-codex", input: null, output: null, stats: ""}] },
+      ],
+    };
+    let saved, synced = 0, resets = 0;
+    await p.route("**/api/studio/routing_*", (route) => {
+      const action = route.request().url().split("_").at(-1);
+      if (action === "save") {
+        saved = route.request().postDataJSON();
+        routingData = {...routingData, ...saved, channels: saved.channels.map((c, i) => ({
+          ...routingData.channels[i], ...c, models: c.models.map((m, j) => ({...routingData.channels[i].models[j], ...m})),
+        }))};
+      }
+      if (action === "refresh") {
+        synced++;
+        routingData.channels[0].note = "已同步 5800 Token";
+      }
+      if (action === "reset") {
+        resets++;
+        routingData.channels[0].models[0].stats = "暂无记录";
+      }
+      return route.fulfill({json: routingData});
+    });
+    await click("#routing");
+    await p.waitForSelector(".routing");
+    await snap("routing");
+    await p.setViewportSize({ width: 320, height: 568 });
+    assert(await p.locator("dialog").evaluate(n => n.scrollWidth <= n.clientWidth));
+    await snap("routing-narrow");
+    await p.setViewportSize({ width: 1440, height: 920 });
+    const channel = p.locator(".routing details").first();
+    assert((await channel.innerText()).includes("写作通过 5 次"));
+    await p.locator(".routing select").first().selectOption("cost");
+    await channel.locator("select").selectOption("compatible");
+    await channel.locator(".rate input").first().fill("0.04");
+    await txt("保存设置");
+    await p.getByText("请补全输入与输出单价，或同时留空。").waitFor();
+    assert.equal(saved, undefined);
+    await channel.locator(".rate input").last().fill("4");
+    await p.locator(".routing details summary").last().click();
+    await p.locator(".routing details select").last().selectOption("codex");
+    assert(await p.locator('.routing button:has-text("立即同步")').isDisabled());
+    await txt("保存设置");
+    await p.getByText("调度设置已保存。").waitFor();
+    assert.equal(saved.strategy, "cost");
+    assert.equal(saved.channels[0].reset_quota, false);
+    assert.equal(saved.channels[0].models[0].input, 0.04);
+    assert.equal(saved.channels[1].source, "codex");
+    await channel.locator("input").first().fill("0");
+    await txt("保存设置");
+    await p.getByText("调度设置已保存。").waitFor();
+    assert.equal(saved.channels[0].reset_quota, true);
+    assert.equal(saved.channels[0].quota, 0);
+    await txt("立即同步");
+    await p.getByText("已同步 5800 Token", { exact: true }).waitFor();
+    assert.equal(synced, 1);
+    p.once("dialog", (d) => d.accept());
+    await txt("清空学习记录");
+    await p.getByText("暂无记录", { exact: true }).waitFor();
+    assert.equal(resets, 1);
+    await click("#close");
     const previews = [];
     let submitted;
     await p.route("**/api/studio/workflow_preview", (route) => {
@@ -196,8 +272,9 @@ const { chromium } = require("playwright-core"),
       return route.fulfill({ json: {
         confirmation: "preview-" + previews.length, mode: "测试", max_calls: 4,
         candidates: ["m1", "m2"].map(id => ({
-          id, label: "候选 " + id, selected: !q.smart_ids || q.smart_ids.includes(id),
+          id, label: "候选 " + id, selected: !q.smart_ids || q.smart_ids.includes(id), note: "历史记录 " + id,
         })),
+        routing_notes: ["成本优先 · 仅使用本轮勾选渠道"],
         routes: ["规划 · m1"], content: "测试材料",
         meta: { steps: [], input_tokens: 4, original_tokens: 8 },
       } });
@@ -208,6 +285,9 @@ const { chromium } = require("playwright-core"),
     });
     await click("#model");
     await p.locator("dialog select").first().selectOption("smart");
+    await click('dialog button:has-text("调度设置")');
+    await txt("返回");
+    assert.equal(await p.locator("dialog select").first().inputValue(), "smart");
     await p.locator("dialog input[type=checkbox]").check();
     await txt("使用跨模型分工");
     await p.reload();
@@ -215,6 +295,9 @@ const { chromium } = require("playwright-core"),
     await p.fill("#prompt", "测试模型分工");
     await click("#preview");
     await p.waitForSelector("#workflowRun");
+    assert((await p.innerText("dialog")).includes("历史记录 m1"));
+    assert((await p.innerText("dialog")).includes("成本优先 · 仅使用本轮勾选渠道"));
+    await snap("routing-preview");
     await click("#close");
     await p.press("#prompt", "Enter");
     await p.waitForSelector("#workflowRun");
@@ -227,13 +310,21 @@ const { chromium } = require("playwright-core"),
     await p.waitForSelector("#workflowRun");
     assert.deepEqual(previews[2].smart_ids, ["m1"]);
     assert.equal(await p.locator('dialog input[value="m2"]').isChecked(), false);
+    await click('dialog button:has-text("调度设置")');
+    await p.locator(".routing select").first().selectOption("manual");
+    assert(await p.locator(".routing .flags label").first().isHidden());
+    await txt("保存设置");
+    await p.waitForSelector("#workflowRun");
+    assert.equal(saved.strategy, "manual");
+    assert.deepEqual(previews[3].smart_ids, ["m1"]);
     await click("#workflowRun");
     await p.waitForSelector('#banner:has-text("模拟停止")');
     assert.equal(submitted.smart, true);
     assert.deepEqual(submitted.smart_ids, ["m1"]);
-    assert.equal(submitted.confirmation, "preview-3");
+    assert.equal(submitted.confirmation, "preview-4");
     await p.unroute("**/api/studio/workflow_preview");
     await p.unroute("**/api/studio/workflow_send");
+    await p.unroute("**/api/studio/routing_*");
     await click("#workflow");
     await p.waitForSelector("#workflowRun");
     assert((await p.innerText("dialog")).includes("固定角色"));

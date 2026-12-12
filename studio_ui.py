@@ -764,6 +764,39 @@ PAGE = r'''<!doctype html>
       .citation{border-left:2px solid var(--blue);padding-left:12px}
       dialog{border:1px solid var(--line);box-shadow:0 24px 100px #16181025}
       dialog::backdrop{background:#10191244;backdrop-filter:blur(4px)}
+      dialog:has(.routing){width:min(660px,94vw)}
+      .routing{font-variant-numeric:tabular-nums}
+      .routing .muted,.routing small,.routeChoices small{display:block;line-height:1.6;margin:3px 0}
+      .routing h3{font-size:14px;margin:0}
+      .routing label:not([hidden]){margin:0;min-width:0}
+      .routing select,.routing input:not([type="checkbox"]){margin:4px 0 0;padding:7px 9px;min-width:0}
+      .routing input[type="checkbox"],.routeChoices input{accent-color:var(--blue);margin:3px 6px 0 0;vertical-align:text-top}
+      .routing .pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}
+      .routing .flags{padding:12px 0 16px;display:grid;gap:9px}
+      .routing .flags small,.routeChoices label small{padding-left:21px}
+      .routing .sectionHead{display:flex;gap:8px;align-items:center;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:10px}
+      .routing .sectionHead button,.routing .reset{font-size:12px;color:var(--blue);padding:5px}
+      .routing details{white-space:normal;border:1px solid var(--line);border-radius:12px;color:var(--fg);padding:10px 12px}
+      .routing summary{font-weight:600}
+      .routing summary small{display:inline;font-weight:400;margin-left:8px}
+      .routing .pair,.routing .rate{margin-top:10px}
+      .routing .rate{display:grid;grid-template-columns:minmax(0,1.7fr) repeat(2,minmax(0,1fr));align-items:center;gap:8px;border-top:1px solid var(--line);padding-top:10px}
+      .routing .rate label{font-size:12px;color:var(--muted)}
+      .routing .rate input{font-size:14px;color:var(--fg)}
+      .routing .bar{position:sticky;bottom:-20px;padding:12px 0;display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:var(--bg);border-top:1px solid var(--line);margin-top:12px}
+      .routing .bar small{flex:1 1 120px;color:var(--blue)}
+      .routing .bar small.error{color:var(--red)}
+      .routeChoices label:not([hidden]){padding:8px 2px;margin:0;border-bottom:1px solid var(--line)}
+      .routeChoices label:last-child{border-bottom:0}
+      .routeChoices .hint{background:var(--active);color:var(--blue);border-radius:10px;padding:10px 12px;margin:8px 0;white-space:pre-line;font-size:13px}
+      @media(max-width:760px){.routing .bar{bottom:-16px}}
+      @media(max-width:520px){
+        .routing .pair{grid-template-columns:1fr}
+        .routing .rate{grid-template-columns:repeat(2,minmax(0,1fr))}
+        .routing .rate>div{grid-column:1/-1}
+        .routing .bar small:empty{display:none}
+        .routing .bar small:not(:empty){flex-basis:100%}
+      }
       @media(max-width:600px){.emblem{width:48px;height:48px}.shortcuts button{padding:7px 8px}#box{padding:9px}}
       @media(max-height:600px){.emblem{display:none}}
     </style>
@@ -788,7 +821,7 @@ PAGE = r'''<!doctype html>
         </div>
         <nav id="projects"></nav>
       </div>
-      <nav><button id="backup" data-i="archive">备份与恢复</button></nav>
+      <nav><button id="routing" data-i="sliders">调度设置</button><button id="backup" data-i="archive">备份与恢复</button></nav>
       <footer>
         <a href="/classic" data-i="settings">设置与经典控制台</a
         ><button id="shutdown" title="退出本机 TokenFlow 服务" data-i="power"></button>
@@ -1154,11 +1187,17 @@ PAGE = r'''<!doctype html>
           );
         const label =
           m.provider === "offline" ? "本地检索" : [m.provider, m.model, m.effort].filter(Boolean).join(" · ");
+        const metrics = m.workflow_metrics;
+        const receipt = metrics?.model_count > 0
+          ? metrics.model_count + " 个模型 · " + metrics.model_calls + " 次调用" +
+            (metrics.estimated_cost != null && metrics.priced_calls === metrics.model_calls
+              ? " · 约 " + Number(metrics.estimated_cost.toPrecision(4)) + " " + metrics.currency : "")
+          : "";
         n.prepend(
           el(
             "summary",
             label + "  ·  " + sources.length + " 处引用  ·  " +
-              (m.workflow_id ? "起始材料约 " : "预计输入 ") + (m.input_tokens ?? "—") + " tokens",
+              (receipt || (m.workflow_id ? "起始材料约 " : "预计输入 ") + (m.input_tokens ?? "—") + " tokens"),
           ),
         );
         n.append(
@@ -1473,6 +1512,162 @@ PAGE = r'''<!doctype html>
         l.append(sel);
         return l;
       }
+      on("routing", () => routingSettings());
+      async function routingSettings(back) {
+        idle();
+        const loading = el("p", "正在读取本机调度设置…");
+        show("调度设置", loading);
+        const data = await api("routing_settings");
+        if (modal.open && loading.isConnected) renderRouting(data, back);
+      }
+      function renderRouting(data, back, message = "") {
+        const panel = el("div", "", "routing"),
+          top = el("div", "", "pair"),
+          strategy = option("跨模型分工策略", [
+            ["balanced", "均衡"], ["cost", "成本优先"], ["quality", "质量优先"], ["manual", "按原计划"],
+          ], data.strategy),
+          currency = option("手工价格 · 每百万 Token", [["USD", "美元 USD"], ["CNY", "人民币 CNY"]], data.currency),
+          hint = el("small"),
+          flags = el("div", "", "flags"),
+          failover = check("额度不足、服务不可用或规划格式错误时自动改派", data.failover),
+          managed = check("允许按需加载本地模型", data.allow_managed),
+          head = el("div", "", "sectionHead"),
+          bar = el("div", "", "bar"),
+          notice = el("small", message);
+        notice.setAttribute("role", "status");
+        function explain() {
+          const value = strategy.lastChild.value;
+          hint.textContent = {
+            balanced: "兼顾可用额度、价格和同类任务的历史表现。",
+            cost: "在可用模型中优先降低预估费用。缺少单价时无法精确比价。",
+            quality: "优先参考模型在同类任务中的表现，仍遵守额度限制。",
+            manual: "沿用规划器的分配，额度不足时停止，不自动改派。",
+          }[value];
+          failover.hidden = value === "manual";
+        }
+        strategy.lastChild.onchange = explain;
+        explain();
+        top.append(strategy, currency);
+        managed.append(el("small", "评估任务规模和电脑负载后，再决定是否启动本机 Ollama 或 FreeToken。"));
+        flags.append(failover, managed);
+        panel.append(top, hint, flags, head,
+          el("small", "手工额度按渠道共用，留空表示不设限，填 0 暂停分配。输入与输出单价请成对填写或同时留空。"),
+          el("small", "仅同步已启用的数据源。自动同步会访问对应服务，兼容接口读取已保存连接的 /models。"));
+        const rows = [];
+        function numeric(title, value, integer = false) {
+          const label = el("label", title), input = el("input");
+          input.type = "number";
+          input.min = "0";
+          input.step = integer ? "1" : "any";
+          input.placeholder = integer ? "不设限" : "未知";
+          input.value = value ?? "";
+          label.append(input);
+          return label;
+        }
+        function number(label) {
+          const field = label.lastChild;
+          if (!field.validity.valid || (field.value && field.step === "1" && !Number.isSafeInteger(field.valueAsNumber))) {
+            field.closest("details").open = true;
+            field.focus();
+            throw Error(field.step === "1" ? "额度请填写非负整数。" : "单价请填写非负数。");
+          }
+          return field.value === "" ? null : field.valueAsNumber;
+        }
+        for (const c of data.channels) {
+          const section = el("details"),
+            summary = el("summary", c.name),
+            pair = el("div", "", "pair"),
+            quota = numeric("手工剩余额度 · Token", c.quota, true),
+            source = option("自动同步来源", [
+              ["off", "关闭同步"],
+              ...(c.id === "native:codex" ? [["codex", "Codex 额度窗口"]] :
+                [["openrouter", "OpenRouter 价格与额度"], ["deepseek", "DeepSeek 余额"], ["compatible", "兼容接口价格"]]),
+            ], c.source);
+          const balance = c.remaining == null ? "" : " · 同步剩余 " + c.remaining.toLocaleString() + " Token";
+          summary.append(el("small", c.models.length + " 个模型" + balance));
+          pair.append(source, quota);
+          section.open = !rows.length;
+          section.append(summary, pair);
+          if (c.note) section.append(el("small", c.note));
+          const models = c.models.map((m) => {
+            const rate = el("div", "", "rate"), name = el("div", m.id),
+              input = numeric("输入单价", m.input), output = numeric("输出单价", m.output);
+            if (m.note) name.append(el("small", m.note));
+            if (m.stats) name.append(el("small", m.stats));
+            rate.append(name, input, output);
+            section.append(rate);
+            return () => {
+              const price = { id: m.id, input: number(input), output: number(output) };
+              if ((price.input == null) !== (price.output == null)) {
+                section.open = true;
+                (price.input == null ? input : output).lastChild.focus();
+                throw Error("请补全输入与输出单价，或同时留空。");
+              }
+              return price;
+            };
+          });
+          rows.push(() => {
+            const value = number(quota);
+            return { id: c.id, source: source.lastChild.value, quota: value,
+              reset_quota: value !== (c.quota ?? null), models: models.map(read => read()) };
+          });
+          panel.append(section);
+        }
+        if (!rows.length) panel.append(el("p", "请先在经典控制台中添加模型连接。", "muted"));
+        let dirty = false, working = false;
+        const refresh = btn("立即同步", "down", () => update("routing_refresh", "已检查同步来源，详情见各渠道。")),
+          reset = btn("清空学习记录", "trash", () => {
+            if (confirm("清空全部模型的任务表现统计？此操作无法撤销。"))
+              return update("routing_reset", "学习记录已清空。");
+          }, "reset"),
+          save = btn("保存设置", "check", () => update("routing_save", "调度设置已保存。"), "solid"),
+          leave = btn(back ? "返回" : "关闭", "", () => {
+            if (!dirty || confirm("放弃未保存的调度设置？")) return back ? back() : modal.close();
+          });
+        head.append(el("h3", "渠道和模型", "grow"), refresh);
+        bar.append(notice, leave, save);
+        panel.append(reset, bar);
+        function disable() {
+          refresh.disabled = reset.disabled = working || dirty;
+          save.disabled = leave.disabled = working;
+        }
+        panel.oninput = panel.onchange = () => {
+          dirty = true;
+          notice.className = "";
+          notice.textContent = "设置有改动，保存后可同步。";
+          disable();
+        };
+        async function update(action, feedback) {
+          if (working) return;
+          notice.className = "";
+          try {
+            let payload = {};
+            if (action === "routing_save") {
+              payload = {strategy: strategy.lastChild.value, currency: currency.lastChild.value,
+                allow_managed: managed.firstChild.checked, failover: failover.firstChild.checked,
+                channels: rows.map(read => read())};
+              if (payload.currency !== data.currency &&
+                  payload.channels.some(c => c.models.some(m => m.input != null || m.output != null)) &&
+                  !confirm("切换币种不会换算已填单价。确认使用新币种保存这些数字？")) return;
+            }
+            working = true;
+            disable();
+            panel.querySelectorAll("input,select").forEach(n => n.disabled = true);
+            notice.textContent = action === "routing_refresh" ? "正在同步价格和额度…" : "正在保存…";
+            const result = await api(action, payload);
+            if (!modal.open || !panel.isConnected) return;
+            if (action === "routing_save" && back) return back();
+            renderRouting(result, back, feedback);
+          } catch (e) {
+            working = false;
+            disable();
+            panel.querySelectorAll("input,select").forEach(n => n.disabled = false);
+            notice.className = "error";
+            notice.textContent = e.message;
+          }
+        }
+        show("调度设置", panel);
+      }
       const effortLabel = (v) =>
         ({
           auto: "自动",
@@ -1605,6 +1800,9 @@ PAGE = r'''<!doctype html>
             apply,
             a,
           );
+          if (p.id === "smart")
+            panel.insertBefore(btn("调度设置", "sliders", () =>
+              routingSettings(() => show("选择模型", select, panel))), a);
         }
         select.lastChild.onchange = refresh;
         show("选择模型", select, panel);
@@ -2088,13 +2286,18 @@ PAGE = r'''<!doctype html>
         settings.href = "/classic";
         settings.target = "_blank";
         settings.rel = "noopener";
+        const routing = btn("调度设置", "sliders", () => routingSettings(() =>
+          previewWorkflow(true, selected().length ? selected() : ids)));
+        routing.hidden = !dynamic;
+        const choices = el("div", "", "routeChoices");
+        const selected = () => Array.from(choices.querySelectorAll("input:checked"), i => i.value);
         if (!promptBox.value.trim()) {
-          show(title, el("p", "先在对话框写下任务，再预览分工与起始材料。确认运行后，结果写回当前对话。"), settings);
+          show(title, el("p", "先在对话框写下任务，再预览分工与起始材料。确认运行后，结果写回当前对话。"), routing, settings);
           return;
         }
         const original = payload(), p = { ...original, smart: dynamic };
         if (ids) p.smart_ids = ids;
-        const loading = el("p", "正在本机整理材料…");
+        const loading = el("p", dynamic ? "正在核对候选模型、额度与起始材料…" : "正在本机整理材料…");
         show(title, loading, settings);
         let d;
         try {
@@ -2102,11 +2305,11 @@ PAGE = r'''<!doctype html>
         } catch (e) {
           if (!modal.open || !loading.isConnected) return;
           loading.remove();
+          body.prepend(routing);
           throw e;
         }
         if (!modal.open || !loading.isConnected) return;
-        const choices = el("div"), candidates = dynamic ? d.candidates || [] : [];
-        const selected = () => Array.from(choices.querySelectorAll("input:checked"), i => i.value);
+        const candidates = dynamic ? d.candidates || [] : [];
         const start = btn("按此配置运行", "up", async () => {
           idle();
           if (JSON.stringify(payload()) !== JSON.stringify(original)) throw Error("任务已变化，请重新预览。");
@@ -2119,11 +2322,15 @@ PAGE = r'''<!doctype html>
         const refresh = btn("更新分工预览", "eye", () => previewWorkflow(true, selected()));
         refresh.hidden = true;
         if (dynamic) {
-          choices.append(el("strong", "本轮允许使用的模型"),
-            el("p", "只勾选允许接收本次材料的模型。实际分配随任务变化，可在结果中查看。每轮单独确认。", "muted"));
+          const heading = el("div", "", "row");
+          heading.append(el("strong", "本轮允许使用的模型", "grow"), routing);
+          choices.append(heading);
+          if (d.routing_notes?.length) choices.append(el("div", d.routing_notes.join("\n"), "hint"));
+          choices.append(el("small", "只勾选允许接收本次材料的模型。可在结果中查看实际分配。"));
           for (const c of candidates) {
             const row = check(c.label, c.selected);
             row.firstChild.value = c.id;
+            if (c.note) row.append(el("small", c.note));
             choices.append(row);
           }
           const initial = JSON.stringify(selected());

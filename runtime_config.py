@@ -425,7 +425,7 @@ class RuntimeConfig:
         return {"connections": self.profiles(), "native": native_catalogs(), **self.settings(),
                 "key_storage": "Windows DPAPI（当前系统用户）" if os.name == "nt" else "仅文件所有者可读"}
 
-    def discover_codex(self) -> dict:
+    def _codex_read(self, method, params=None) -> dict:
         import queue
         import subprocess
         import threading
@@ -434,7 +434,8 @@ class RuntimeConfig:
         if not command:
             raise ValueError("未安装 Codex CLI")
         process = subprocess.Popen(command + ["app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+                                   stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         messages = queue.Queue()
         def read():
             for line in process.stdout:
@@ -462,21 +463,27 @@ class RuntimeConfig:
             send({"id": 0, "method": "initialize", "params": {"clientInfo": {"name": "tokenflow", "version": "0.1.0"}}})
             response(0)
             send({"method": "initialized", "params": {}})
-            send({"id": 1, "method": "model/list", "params": {"limit": 50, "includeHidden": False}})
-            data = response(1).get("data", [])
-            models = clean_models([m.get("model") or m.get("id") for m in data if isinstance(m, dict)])
-            if not models:
-                raise ValueError("Codex 未返回可选择的模型")
-            selected = next((m.get("model") or m.get("id") for m in data if m.get("isDefault")), models[0])
-            catalog = {"models": models, "default_model": selected, "provider": native_catalogs()["codex"]["provider"]}
-            with self.connect() as db:
-                db.execute("INSERT OR REPLACE INTO settings VALUES('catalog:codex',?)", (json.dumps(catalog),))
-            return catalog
+            message = {"id": 1, "method": method}
+            if params is not None:
+                message["params"] = params
+            send(message)
+            return response(1)
         finally:
             process.kill()
             process.wait()
             for stream in (process.stdin, process.stdout):
                 stream.close()
+
+    def discover_codex(self) -> dict:
+        data = self._codex_read("model/list", {"limit": 50, "includeHidden": False}).get("data", [])
+        models = clean_models([m.get("model") or m.get("id") for m in data if isinstance(m, dict)])
+        if not models:
+            raise ValueError("Codex 未返回可选择的模型")
+        selected = next((m.get("model") or m.get("id") for m in data if m.get("isDefault")), models[0])
+        catalog = {"models": models, "default_model": selected, "provider": native_catalogs()["codex"]["provider"]}
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO settings VALUES('catalog:codex',?)", (json.dumps(catalog),))
+        return catalog
 
     def discover_local(self) -> dict:
         from concurrent.futures import ThreadPoolExecutor
@@ -689,6 +696,7 @@ class ConnectionClient(OpenAICompatibleProvider):
         self.timeout = timeout
         self.spec = ProviderSpec("saved_connection", "", "TOKENFLOW_CONNECTION_KEY", self.base_url, "saved")
         self._omniroute_key = None
+        self.quota_headers = {}
 
     def models(self) -> list[str]:
         from urllib.parse import urlsplit
@@ -724,9 +732,17 @@ class ConnectionClient(OpenAICompatibleProvider):
             if is_loopback_url(base_url or self.base_url):
                 handlers.append(ProxyHandler({}))
             with build_opener(*handlers).open(request, timeout=self.timeout) as response:
+                from routing_feeds import headers_quota
+                self.quota_headers = headers_quota(response.headers)
                 return _read_json(response)
         except HTTPError as exc:
-            raise ProviderError(f"连接 HTTP {exc.code}；请检查协议、地址与 Key") from exc
+            from routing_feeds import headers_quota
+            self.quota_headers = headers_quota(exc.headers or {})
+            error = ProviderError(f"连接 HTTP {exc.code}；请检查协议、地址与 Key")
+            error.http_status = exc.code
+            retry = exc.headers.get("Retry-After", "") if exc.headers else ""
+            error.retry_after = min(3600, int(retry)) if re.fullmatch(r"[0-9]{1,8}", retry) else 0
+            raise error from exc
         except (URLError, TimeoutError, OSError) as exc:
             raise ProviderError("连接失败或超时；请检查提供商服务") from exc
 

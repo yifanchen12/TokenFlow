@@ -249,12 +249,14 @@ def catalog():
 
 
 @contextmanager
-def _local_service(kind, cancel_event=None):
+def _local_service(kind, cancel_event=None, *, before_use=None):
     with _LOCAL:
         if cancel_event and cancel_event.is_set():
             raise _Notice("本次任务已取消。")
         url = _endpoint(kind)
         models = _models(_client(url, 0.5))
+        if before_use:
+            before_use(bool(models))
         if models:
             yield _client(url), models, False
             return

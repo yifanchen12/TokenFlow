@@ -4,6 +4,9 @@ import json
 
 
 def dispatch(action, data):
+    if action in ("routing_settings", "routing_save", "routing_refresh", "routing_reset"):
+        from routing_policy import settings_api
+        return settings_api(action, data)
     if action == "progress":
         from studio_chat import progress
 

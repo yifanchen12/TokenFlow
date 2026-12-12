@@ -1,4 +1,4 @@
-# TokenFlow 1.0
+# TokenFlow 1.1
 
 **Send less context, switch models mid-conversation, and delegate multi-step work.**
 
@@ -21,7 +21,13 @@ TokenFlow runs a project workspace on your computer. Search your files without a
 | Switch models | Choose a new model and supported reasoning effort in the same chat | TokenFlow assembles the next request from available history and sources. Long histories may be shortened |
 | Delegate a task | From 1.0.1, select 自动 · 跨模型分工 and review the allowed models and materials. Use 按角色分工 for fixed role assignments | The planner may choose a different model per step. Simple tasks can skip planning. Planning and review may receive original material |
 
-Local auto stays local. Cross-model tasks use registered connections and supported native Codex text models within the current policy. Register local services first. Check availability and quota separately.
+Local auto stays local. Cross-model tasks use registered connections, supported native Codex text models and optional on-demand local runtimes within the current policy.
+
+## Adaptive routing
+
+Open 调度设置 to balance cost, available quota and past performance, prioritize price or quality, or keep the original plan. Set optional per-channel token budgets and paired per-million input and output rates. External price and quota sync and on-demand local loading are opt-in. Only approved models can receive work. A quota rejection can move the failed step to another approved channel without repeating completed steps.
+
+Cost mode compares known same-currency quotes across the remaining steps and review. The search uses estimated token counts and has a bounded work limit. Missing prices stay unknown. Estimates exclude cache discounts, hidden provider overhead and local energy costs. See the [routing guide](docs/项目对话版使用指南.md#调度设置).
 
 Run `python scripts/eval_studio.py` to compare estimated inputs on 60 repository cases used in development. String retention and input size cannot establish answer quality or billing savings. Multi-stage work can increase total usage.
 

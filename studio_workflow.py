@@ -8,6 +8,7 @@ from runtime_config import RuntimeConfig
 from runtime_ownership import LIVE_STATES
 from studio_chat import chat, check, report
 from task_orchestrator import cancel_task, remote_api_target, start_task
+import routing_policy as routing
 
 MODES = {
     "hybrid": "端云协作",
@@ -87,6 +88,11 @@ def smart_config(store, selected):
         from tokenflow import _resolve_harness_command
         if _resolve_harness_command("codex"):
             add("native:codex", "Codex CLI（外部 · 隔离文本）", [native["default_model"], *native["models"]])
+    policy = routing.options(store)
+    if policy["allow_managed"] and mode != "remote_only":
+        from routing_local import discover
+        for route in discover():
+            pool[f"m{len(pool)+1}"] = route
     if not pool:
         raise ValueError("当前端云策略下没有候选模型。请在连接设置中登记模型，或选择单模型模式。")
     if selected is None:
@@ -112,7 +118,10 @@ def smart_config(store, selected):
         preferred = [v for v in options if v["target"] == target]
         chosen = next((v for v in preferred if v["model"] == model), (preferred or options)[0])
         settings["roles"][role], settings["role_models"][role] = chosen["target"], chosen["model"]
-    return store.for_smart_task(settings, allowed), candidates
+    config = store.for_smart_task(settings, allowed)
+    config.routing_policy = policy
+    config.routing_pool = pool
+    return config, candidates
 
 
 class Workflow:
@@ -132,6 +141,7 @@ class Workflow:
             content,
             self.policy,
             getattr(self.config, "smart_routes", None),
+            getattr(self.config, "routing_policy", None),
         ]
         return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
@@ -174,7 +184,9 @@ class Workflow:
 def call_lines(record):
     return [
         f"{PHASES.get(c['purpose'], c['purpose'])} · {c.get('model') or c['target']} · "
-        f"{STATES.get(c['status'], c['status'])}"
+        f"{STATES.get(c['status'], c['status'])}" +
+        (" · " + c["decision"] if c.get("decision") else "") +
+        (" · " + c["retry_note"] if c.get("retry_note") else "")
         for c in record.get("calls", [])
     ]
 
@@ -206,11 +218,18 @@ def outcome(record, meta):
                 "reported_input_tokens",
                 "reported_output_tokens",
                 "usage_complete",
+                "estimated_cost",
+                "currency",
+                "priced_calls",
+                "model_count",
+                "retry_count",
             )
             if k in metrics
         },
     )
     meta["steps"].extend(call_lines(record))
+    for note in record.get("routing_notes", []):
+        meta["steps"].append(note)
     meta["workflow_steps"] = [
         {
             "instruction": str(step.get("instruction", ""))[:300],
@@ -222,6 +241,11 @@ def outcome(record, meta):
     ]
     meta["steps"].append(f"{label} · 经典控制台任务 {record['id']}")
     if metrics:
+        if metrics.get("estimated_cost") is not None:
+            meta["steps"].append(
+                f"按用量估算 {metrics['estimated_cost']:.6g} {metrics['currency']}，"
+                f"有报价的调用 {metrics['priced_calls']}/{metrics['model_calls']}。未报价部分未计入。"
+            )
         meta["steps"].append(
             f"编排共 {metrics.get('model_calls', 0)} 次阶段调用，合计估算输入 "
             f"{metrics.get('estimated_input_tokens', 0)} Token。工具内部调用可能另计。"
@@ -245,7 +269,10 @@ def dispatch(store, data, preview):
     if preview:
         rows = routes(policy)
         if workflow.candidates:
+            from adaptive_routing import preview_routes
+            response["routing_notes"] = preview_routes(workflow.config, workflow.candidates, response["meta"]["input_tokens"])
             rows = [rows[0], rows[2].replace("执行", "单步默认", 1), rows[3]]
+            rows = ["首选" + row for row in rows]
             rows.extend(f"{k} · {v['label']}" for k, v in workflow.config.smart_routes.items())
         response.update(
             confirmation=workflow.digest(data["text"].strip(), response["content"]),

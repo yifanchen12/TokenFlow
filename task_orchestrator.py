@@ -114,6 +114,9 @@ class TaskCancelled(RuntimeError):
 
 def target_info(target: str, store: RuntimeConfig, settings: dict) -> dict:
     """Execution location comes from saved configuration, never the model's label."""
+    if target.startswith("managed:") and any(
+            r.get("managed") and r["target"] == target for r in getattr(store, "smart_routes", {}).values()):
+        return {"target": target, "location": "local", "name": target.split(":")[1] + " · 按需运行"}
     if target.startswith("native:"):
         harness = target.split(":", 1)[1]
         binding = settings["bindings"].get(harness, {})
@@ -213,7 +216,7 @@ def task_preflight(data: dict, store: RuntimeConfig | None = None, *, source_sta
                     issues.append(f"角色 {role} 需要已保存的远程 HTTPS API 连接")
                     continue
                 routes.append({"role": role, **info})
-                if not target.startswith("native:") and not store.profile(target)["models"]:
+                if not target.startswith(("native:", "managed:")) and not store.profile(target)["models"]:
                     issues.append("角色 " + role + " 的连接尚未登记模型")
             except ValueError:
                 issues.append("角色 " + role + " 的连接不存在，请重新配置")
@@ -448,6 +451,7 @@ class TaskRun:
         if self.mode not in COLLABORATION_MODES:
             raise ValueError("协同策略无效")
         self.smart_routes = getattr(store, "smart_routes", {})
+        self.route_lookahead = []
         self.api_dispatch = not self.smart_routes and self.mode == 'hybrid' and self.settings.get('api_dispatch', False) and not evaluation_mode
         self.dispatch_options = {}
         self.preparation_model = self.settings["role_models"]["local"]
@@ -533,6 +537,12 @@ class TaskRun:
         return local_connection(self.store, self.settings, self.mode)
 
     def call(self, target: str, task: str, content: str, purpose: str, model: str = "auto", *, response_schema: dict | None = None) -> str:
+        if self.smart_routes:
+            from adaptive_routing import execute
+            return execute(self, target, task, content, purpose, model, response_schema)
+        return self._call_once(target, task, content, purpose, model, response_schema=response_schema)
+
+    def _call_once(self, target, task, content, purpose, model, *, response_schema=None):
         import tokenflow as tf
         self.check_cancel()
         if self.mode == "remote_only" and not remote_api_target(target, self.store):
@@ -573,7 +583,15 @@ class TaskRun:
         self.run["calls"].append(record)
         self.flush()
         try:
-            if target.startswith("native:"):
+            if target.startswith("managed:") and self.smart_routes:
+                from routing_local import chat
+                route = next(r for r in self.smart_routes.values()
+                             if r["target"] == target and r["model"] == model and r.get("managed"))
+                record["local"] = True
+                response = chat(route, stage_input(task, content), max_tokens, self.cancel_event, response_schema)
+                record["usage"] = reported_usage(response)
+                output = response_text(response)
+            elif target.startswith("native:"):
                 harness = target.split(":", 1)[1]
                 record["local"] = False
                 binding = self.settings["bindings"][harness]
@@ -592,6 +610,10 @@ class TaskRun:
                 if options:
                     record['isolation'] = execution.get('isolation', {'policy': 'isolated_text_v1', 'complete': False})
                 if not execution.get("ok"):
+                    if execution.get("quota_exhausted"):
+                        error = ProviderError("Codex 额度已用尽")
+                        error.quota_exhausted = True
+                        raise error
                     raise RuntimeError("Harness 执行失败：" + execution.get("error", "未知错误")[:500])
                 if execution.get("output_truncated"):
                     raise RuntimeError("Harness 输出被截断，不能作为完整结果验收")
@@ -609,12 +631,23 @@ class TaskRun:
                 self.check_cancel()
                 context_window = self.ollama_context or (self.settings["context_window_tokens"] if profile["protocol"] == "ollama" else None)
                 options = {"context_window": context_window} if context_window is not None else {}
-                if self.api_dispatch and purpose == 'planner' and profile['protocol'] == 'openai' and selected.startswith('deepseek-v4-'):
+                structured_route = (self.api_dispatch and purpose == "planner") or (
+                    self.smart_routes and purpose in ("planner", "reviewer", "recheck"))
+                if structured_route and profile['protocol'] == 'openai' and selected.startswith('deepseek-v4-'):
                     options['route_json'] = True
                     record['request_mode'] = 'deepseek_nonthinking_json_dispatch'
-                if response_schema is not None:
+                if response_schema is not None and (not self.smart_routes or profile["protocol"] == "ollama"):
                     options["response_schema"] = response_schema
-                response = ConnectionClient(profile).chat(selected, stage_input(task, content), max_tokens=max_tokens, **options)
+                client = ConnectionClient(profile)
+                if self.smart_routes and profile["protocol"] == "ollama":
+                    info = client._request("/api/show", {"model": selected}, base_url=profile["base_url"][:-3])
+                    if not info or info.get("remote_model") or info.get("remote_host"):
+                        raise ProviderError("本机分工拒绝使用远程 Ollama 模型")
+                try:
+                    response = client.chat(selected, stage_input(task, content), max_tokens=max_tokens, **options)
+                finally:
+                    if self.smart_routes and client.quota_headers:
+                        record["quota_headers"] = client.quota_headers
                 record.update(model=selected, usage=reported_usage(response))
                 output = response_text(response)
                 if profile.get("api_key"):
@@ -641,6 +674,9 @@ class TaskRun:
         total = 0
         for call in self.run["calls"]:
             usage = call["usage"]
+            if (not usage and call.get("retry_cause") in ("rate", "quota")
+                    and not (call.get("isolation") or {}).get("reported_usage_subtotal")):
+                continue
             charged = usage.get("total_tokens", usage.get("prompt_tokens", call["estimated_input_tokens"]) +
                                 usage.get("completion_tokens", call.get("max_output_tokens", 2400)))
             subtotal = (call.get('isolation') or {}).get('reported_usage_subtotal', {}).get('total_tokens', 0)
@@ -650,7 +686,7 @@ class TaskRun:
     def role_call(self, role: str, task: str, content: str, *, purpose: str | None = None, response_schema: dict | None = None) -> str:
         target = self.settings["roles"][role]
         schema = None
-        if not target.startswith("native:") and (self.ollama_context is not None or self.store.profile(target)["protocol"] == "ollama"):
+        if self.smart_routes or (not target.startswith("native:") and (self.ollama_context is not None or self.store.profile(target)["protocol"] == "ollama")):
             schema = (response_schema or (REFERENCE_SCHEMA if structured_kind(self.task) else REVIEW_SCHEMA)) if role == "reviewer" else (DISPATCH_SCHEMA if self.api_dispatch else PLAN_SCHEMA) if role == "planner" else None
             if self.smart_routes and role == "planner":
                 schema = copy.deepcopy(PLAN_SCHEMA)
@@ -1049,6 +1085,14 @@ class TaskRun:
             if self.evaluation_mode != "raw":
                 self.review_reservation()
                 self.reserve_review = True
+            if self.smart_routes:
+                from adaptive_routing import stage as estimate_stage
+                from routing_policy import refresh
+                refresh(self.store, self.store.routing_policy, {r["target"] for r in self.smart_routes.values()})
+                audit = estimate_stage(self.store, self.settings["roles"]["reviewer"],
+                                       self.settings["role_models"]["reviewer"], "reviewer",
+                                       *self.review_input("", self.content, stats))
+                self.route_lookahead = [audit]
             try:
                 context = self.content if self.evaluation_mode or self.api_dispatch else self.select_context()
             except (OSError, sqlite3.Error):
@@ -1140,6 +1184,7 @@ class TaskRun:
                 reused = {r["id"]: r for r in self.resume_state.get("completed", [])}
                 minimum = 0
                 estimated_results = []
+                upcoming = []
                 for step in steps:
                     inputs = step_input(step, context, estimated_results)
                     estimated_results.append({"id": step["id"], "status": "completed",
@@ -1151,6 +1196,9 @@ class TaskRun:
                     if "route" in step:
                         target = self.smart_routes[step["route"]]["target"]
                     instruction = self.step_instruction(step, step is steps[-1])
+                    if self.smart_routes:
+                        upcoming.append(estimate_stage(self.store, target, self.smart_routes[step["route"]]["model"],
+                                                       "model_step", instruction, inputs, step["instruction"]))
                     minimum += stage_tokens(instruction, inputs, target) + self.settings["output_limits"][role]
                 if self.budget_used() + minimum + self.review_reservation(self.settings["output_limits"]["executor"]) > self.settings["max_task_tokens"]:
                     raise RuntimeError("计划执行与最终验收超过剩余 Token 预算")
@@ -1217,6 +1265,8 @@ class TaskRun:
                         output = self.call("native:" + step["harness"], instruction, inputs, "harness_step")
                     elif "route" in step:
                         route = self.smart_routes[step["route"]]
+                        upcoming.pop(0)
+                        self.route_lookahead = [*upcoming, audit]
                         output = self.call(route["target"], instruction, inputs, "model_step", route["model"])
                     else:
                         output = self.role_call("executor", instruction, inputs)
@@ -1288,6 +1338,14 @@ class TaskRun:
                                    "note": "差值对比一次原文输入，可能为负。估算不含 Harness 内部调用，不能作为计费或节省承诺。"}
             self.run["metrics"]["reported_total_tokens"] = (sum(c["usage"].get("total_tokens", c["usage"]["prompt_tokens"] + c["usage"]["completion_tokens"]) for c in calls)
                                                            if self.run["metrics"]["usage_complete"] else None)
+            if self.smart_routes:
+                priced = [c for c in calls if "estimated_cost" in c]
+                self.run["metrics"].update(
+                    estimated_cost=sum(c["estimated_cost"] for c in priced) if priced else None,
+                    currency=self.store.routing_policy["currency"], priced_calls=len(priced),
+                    model_count=len({(c["target"], c["model"]) for c in calls if c["status"] == "completed"}),
+                    retry_count=sum(bool(c.get("retry_note")) for c in calls),
+                )
             for purpose in dict.fromkeys(c["purpose"] for c in calls):
                 group = [c for c in calls if c["purpose"] == purpose]
                 complete = all("prompt_tokens" in c["usage"] and "completion_tokens" in c["usage"] for c in group)
@@ -1297,6 +1355,12 @@ class TaskRun:
                     "reported_output_tokens": sum(c["usage"]["completion_tokens"] for c in group) if complete else None,
                     "duration_ms": sum(c.get("duration_ms", 0) for c in group)}
             self.run["finished_at"] = time.time()
+            if self.smart_routes:
+                from routing_policy import learn
+                try:
+                    learn(self.store, self.run)
+                except (sqlite3.Error, OSError):
+                    self.run.setdefault("routing_notes", []).append("未能保存本次学习统计。")
             self.flush()
             if self.settings["history_max_runs"] or self.settings["history_retention_days"]:
                 try:
