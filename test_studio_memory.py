@@ -117,6 +117,15 @@ class ProjectMemory(unittest.TestCase):
         del manifest["projects"][0]["memories"]
         self.assertFalse(dispatch("state", {"project": restore()["project"]})["memories"])
 
+    def test_restored_history_has_no_control_over_original_run(self):
+        meta = dict(workflow_id="1"*32, resume_id="2"*32, resume_args={"files": ["original"]},
+                    workflow_metrics={"model_count": 2}, workflow_steps=[{"instruction":"提取编号"}])
+        self.store.append(self.project, "", "问题", "回答", meta)
+        copy = dispatch("restore", dispatch("backup", {"project": self.project}))["project"]
+        chat_id = dispatch("state", {"project": copy})["chats"][0]["id"]
+        saved = dispatch("state", {"project": copy, "chat": chat_id})["messages"][-1]["meta"]
+        self.assertEqual(saved, {k: meta[k] for k in ("workflow_steps", "workflow_metrics")})
+
     def test_single_model_binds_preview_before_selector_and_final_call(self):
         self.upload("上线条件一")
         self.upload("上线条件二")

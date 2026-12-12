@@ -546,6 +546,10 @@ class StudioStore:
                         for m in c["messages"]:
                             if m["role"] not in ("user", "assistant") or not isinstance(m["meta"], dict):
                                 raise ValueError("无效消息")
+                            # A restored project gets new identities. History is portable,
+                            # but it must not control the original run or its feedback.
+                            for field in ("workflow_id", "resume_id", "resume_args"):
+                                m["meta"].pop(field, None)
                             db.execute(
                                 "INSERT INTO messages(chat,role,content,meta) VALUES (?,?,?,?)",
                                 (chat, m["role"], _string(m["content"]), json.dumps(m["meta"])),

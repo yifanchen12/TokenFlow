@@ -1395,7 +1395,9 @@ def run_server(host: str = "127.0.0.1", port: int = 8765, *, open_browser: bool 
         if open_browser:
             import webbrowser
             threading.Timer(0.8, lambda: webbrowser.open(f"http://{host}:{server.server_port}")).start()
-        server.serve_forever()
+        from desktop_shell import desktop_service
+        with desktop_service(server, RuntimeConfig()):
+            server.serve_forever()
     except KeyboardInterrupt:
         print("\nTokenFlow stopped")
     finally:

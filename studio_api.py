@@ -4,6 +4,18 @@ import json
 
 
 def dispatch(action, data):
+    if action in ("desktop_settings", "desktop_save"):
+        from desktop_shell import settings_api
+
+        return settings_api(action, data)
+    if action == "routing_feedback":
+        from routing_policy import feedback_api
+
+        return feedback_api(data)
+    if action == "efficiency":
+        from routing_policy import efficiency
+
+        return efficiency()
     if action in ("routing_settings", "routing_save", "routing_refresh", "routing_reset"):
         from routing_policy import settings_api
         return settings_api(action, data)

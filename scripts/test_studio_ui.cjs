@@ -30,7 +30,8 @@ const { chromium } = require("playwright-core"),
       executablePath: process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe",
       headless: true,
     });
-    const p = await browser.newPage({ viewport: { width: 1440, height: 920 } }),
+    const context = await browser.newContext({ viewport: { width: 1440, height: 920 } });
+    const p = await context.newPage(),
       errors = [];
     p.setDefaultTimeout(6500);
     p.on("pageerror", (e) => {
@@ -341,6 +342,85 @@ const { chromium } = require("playwright-core"),
     await p.reload();
     await p.waitForSelector('#route:has-text("测试渠道")');
     assert.equal(await p.innerText("#effortName"), "高");
+    await click("#prefs");
+    await txt("项目记忆 · 0");
+    await txt("添加记忆");
+    await p.fill("dialog textarea", "云杉代号 A31 <img onerror=alert(1)>");
+    await p.getByLabel("固定到每次生成").check();
+    await txt("保存记忆");
+    await p.getByText("项目记忆 · 设计项目").waitFor();
+    assert.equal(await p.locator("dialog img").count(), 0);
+    await snap("project-memory");
+    await click("#close");
+    await p.fill("#prompt", "请核对代号");
+    let memoryRequest;
+    await p.route("**/api/studio/send", (route) => {
+      memoryRequest = route.request().postDataJSON();
+      return route.fulfill({status: 400, json: {error: "测试结束"}});
+    });
+    await click("#send");
+    await p.getByText("确认本轮项目记忆").waitFor();
+    assert.equal(memoryRequest, undefined);
+    assert((await p.innerText("dialog .wrap")).includes("A31"));
+    await txt("确认并发送");
+    await p.waitForSelector('#banner:has-text("测试结束")');
+    assert(memoryRequest.memory_confirmation && !memoryRequest.confirmation);
+    await p.unroute("**/api/studio/send");
+    await click("#insights");
+    await txt("尚无分工记录");
+    await click("#close");
+    await click("#desktopPrefs");
+    await p.locator("dialog select").waitFor();
+    assert.equal(await p.locator("dialog select").inputValue(), "");
+    await click("#close");
+    const quick = await p.context().newPage();
+    await quick.goto(p.url().split("#")[0] + "#quick");
+    await quick.waitForSelector('#projectName:has-text("设计项目")');
+    assert.equal(await quick.locator("article").count(), 0);
+    assert(await quick.locator("#prompt").evaluate(n => document.activeElement === n));
+    await quick.close();
+    // A restored message can contain stale checkpoint metadata. Confirm that changing
+    // scope never causes a send, that a failed preview can restart, and votes toggle.
+    const demo = await context.newPage();
+    let resumed, vote = 0;
+    await demo.route("**/api/studio/state", async (r) => {
+      const response = await r.fetch(), state = await response.json();
+      state.messages = [
+        { role: "user", content: "提取项目编号" },
+        { role: "assistant", content: "上次分工中断", meta: {
+          resume_id: "checkpoint", resume_args: { smart_ids: ["m1"], no_files: true, no_memory: true },
+          workflow_id: "checkpoint", workflow_metrics: {model_count: 1, model_calls: 2},
+          workflow_steps: [{id:"A", instruction:"提取编号", output:"A-014", status:"已完成"}],
+        }},
+      ];
+      await r.fulfill({json: state});
+    });
+    await demo.route("**/api/studio/routing_feedback", async (r) => {
+      const q = r.request().postDataJSON();
+      if ("vote" in q) vote = q.vote;
+      await r.fulfill({json:{items:[{index:0, model:"Test", kind:"提取",group:"短输入",vote}]}});
+    });
+    await demo.route("**/api/studio/workflow_preview", async (r) => {
+      resumed = r.request().postDataJSON();
+      await r.fulfill({status:400,json:{error:"断点不可用"}});
+    });
+    await demo.goto(p.url());
+    await demo.getByText("评价分工").click();
+    await demo.getByText("有帮助").click();
+    await demo.locator(".vote[aria-pressed=true]").waitFor();
+    assert.equal(vote, 1);
+    await demo.getByText("有帮助").click();
+    await demo.locator(".vote[aria-pressed=true]").waitFor({state:"hidden"});
+    assert.equal(vote, 0);
+    await demo.click("#close");
+    await demo.getByText("继续未完成步骤").click();
+    await demo.getByText("断点不可用").waitFor();
+    assert(resumed.no_memory && resumed.resume_id === "checkpoint");
+    const nextPreview = demo.waitForRequest("**/api/studio/workflow_preview");
+    await demo.getByText("按当前范围从头预览").click();
+    const request = (await nextPreview).postDataJSON();
+    assert(request.restart && !request.resume_id && !request.no_memory);
+    await demo.close();
     available = false;
     await p.reload();
     await p.waitForSelector('#banner:has-text("无法恢复项目模型")');

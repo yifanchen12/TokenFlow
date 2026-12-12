@@ -786,6 +786,14 @@ PAGE = r'''<!doctype html>
       .routing .bar{position:sticky;bottom:-20px;padding:12px 0;display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:var(--bg);border-top:1px solid var(--line);margin-top:12px}
       .routing .bar small{flex:1 1 120px;color:var(--blue)}
       .routing .bar small.error{color:var(--red)}
+      .meter{height:6px;background:var(--rail);border-radius:5px;overflow:hidden;margin:8px 0}
+      .meter>div{height:100%;background:var(--blue)}
+      .totals{display:flex;flex-wrap:wrap;gap:12px 24px;padding:14px 16px;border-radius:12px;background:var(--rail)}
+      .totals strong{display:block;font-size:23px;line-height:1.3;font-variant-numeric:tabular-nums}
+      .totals small,.dataNote{color:var(--muted);font-size:13px}
+      .memoryText{width:100%;resize:vertical;border:1px solid var(--line);border-radius:10px;padding:10px}
+      .vote[aria-pressed=true]{background:var(--active);color:var(--blue)}
+      #desktopPrefs{flex:none}
       .routeChoices label:not([hidden]){padding:8px 2px;margin:0;border-bottom:1px solid var(--line)}
       .routeChoices label:last-child{border-bottom:0}
       .routeChoices .hint{background:var(--active);color:var(--blue);border-radius:10px;padding:10px 12px;margin:8px 0;white-space:pre-line;font-size:13px}
@@ -811,7 +819,7 @@ PAGE = r'''<!doctype html>
       <nav>
         <button id="new" data-i="edit">新对话</button
         ><button id="search" data-i="search">搜索项目和对话</button
-        ><button id="prefs" data-i="sliders">项目偏好</button
+        ><button id="prefs" data-i="sliders">项目偏好与记忆</button
         ><button id="library" data-i="library">资料空间</button
         ><a href="/desktop" target="_blank" rel="noopener" data-i="screen">桌面助手</a>
       </nav>
@@ -821,9 +829,10 @@ PAGE = r'''<!doctype html>
         </div>
         <nav id="projects"></nav>
       </div>
-      <nav><button id="routing" data-i="sliders">调度设置</button><button id="backup" data-i="archive">备份与恢复</button></nav>
+      <nav><button id="insights" data-i="chart">用量与效率</button><button id="routing" data-i="sliders">调度设置</button><button id="backup" data-i="archive">备份与恢复</button></nav>
       <footer>
         <a href="/classic" data-i="settings">设置与经典控制台</a
+        ><button id="desktopPrefs" title="快捷键与托盘" data-i="keyboard"></button
         ><button id="shutdown" title="退出本机 TokenFlow 服务" data-i="power"></button>
       </footer>
     </aside>
@@ -892,6 +901,8 @@ PAGE = r'''<!doctype html>
     <script>
       "use strict";
       const paths = {
+        keyboard: "M2 5h20v14H2zM6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M8 15h8",
+        chart: "M4 4v16h16M9 15v-4M14 15V5M19 15V8",
         more: "M5 12h.01M12 12h.01M19 12h.01",
         power: "M12 2v10M7 5a9 9 0 1 0 10 0",
         terminal: "M5 6l6 6-6 6m8 0h6",
@@ -1026,6 +1037,7 @@ PAGE = r'''<!doctype html>
         note: "输入任务后按发送，先选择本轮允许使用的模型并核对资料。确认后，程序按步骤分配模型。云端调用可能产生费用。只想在电脑上运行，请选「自动 · 仅本地」。",
       };
       let pending = "",
+        noMemory = false,
         noFiles = false;
       let s = { projects: [], chats: [], files: [], messages: [], project: "", chat: "" },
         providers = [offline],
@@ -1085,12 +1097,13 @@ PAGE = r'''<!doctype html>
         }
         if (changed) {
           $("editHint").hidden = true;
-          drafts.set(key(), { text: promptBox.value, files, noFiles });
+          drafts.set(key(), { text: promptBox.value, files, noFiles, noMemory });
           s = data;
           const d = reset ? null : drafts.get(key());
           promptBox.value = d?.text || "";
           files = d?.files || new Set();
           noFiles = !!d?.noFiles;
+          noMemory = !!d?.noMemory;
           template = localStorage.getItem("tf-template-" + s.project) || "";
           provider = saved?.provider || "offline";
           model = saved?.model || "auto";
@@ -1104,6 +1117,7 @@ PAGE = r'''<!doctype html>
           localStorage.removeItem("tf-template-" + s.project);
         }
         sessionStorage.setItem("tf-view", JSON.stringify([s.project, s.chat]));
+        localStorage.setItem("tf-latest-project", s.project);
         paint();
         bottom();
       }
@@ -1190,6 +1204,8 @@ PAGE = r'''<!doctype html>
         const metrics = m.workflow_metrics;
         const receipt = metrics?.model_count > 0
           ? metrics.model_count + " 个模型 · " + metrics.model_calls + " 次调用" +
+            (metrics.parallel_batches ? " · " + metrics.parallel_batches + " 组并行" : "") +
+            (metrics.reused_steps ? " · 复用 " + metrics.reused_steps + " 步" : metrics.candidate_reused ? " · 仅复核" : "") +
             (metrics.estimated_cost != null && metrics.priced_calls === metrics.model_calls
               ? " · 约 " + Number(metrics.estimated_cost.toPrecision(4)) + " " + metrics.currency : "")
           : "";
@@ -1209,10 +1225,11 @@ PAGE = r'''<!doctype html>
               steps.join("\n"),
           ),
         );
-        if (m.workflow_id) {
+        if (m.workflow_id || m.workflow_metrics) {
           for (const step of Array.isArray(m.workflow_steps) ? m.workflow_steps : []) {
             const section = el("details");
-            section.append(el("summary", [step.status, step.route_label, step.instruction].filter(Boolean).join(" · ")),
+            const origin = step.depends_on?.length && Array.isArray(step.depends_on) ? "承接 " + step.depends_on.join("、") : "";
+            section.append(el("summary", [step.id, step.reused ? "已复用" : step.status, origin, step.route_label, step.instruction].filter(Boolean).join(" · ")),
               el("p", "阶段输出摘录，完整记录见经典控制台。", "muted"),
               el("div", step.output || "没有阶段输出", "wrap"));
             n.append(section);
@@ -1221,7 +1238,7 @@ PAGE = r'''<!doctype html>
           link.href = "/classic";
           link.target = "_blank";
           link.rel = "noopener";
-          n.append(link);
+          if (m.workflow_id) n.append(link);
         }
         sources.forEach((source, i) => {
           const title = "[" + (i + 1) + "] " + source,
@@ -1268,7 +1285,12 @@ PAGE = r'''<!doctype html>
           btn("复制", "copy", () => copy(m.content)),
           btn("按模板导出", "download", () => templates(m.content)),
           btn("存为项目偏好", "sliders", () => preferences(m.content)),
+          btn("记为项目记忆", "plus", () => editMemory({ text: m.content })),
         );
+        if (m.meta?.workflow_metrics?.model_count && !m.meta.workflow_metrics.candidate_reused && m.meta.workflow_id)
+          tools.append(btn("评价分工", "check", () => rateSteps(m)));
+        if (m.meta?.resume_id && m.meta.resume_args)
+          tools.prepend(btn("继续未完成步骤", "up", () => resumeTask(m), "solid"));
         a.append(tools);
         return a;
       }
@@ -1386,6 +1408,9 @@ PAGE = r'''<!doctype html>
         $("stop").hidden = !pending;
         $("send").hidden = !!pending;
         $("chips").replaceChildren();
+        if (s.memories?.length && provider !== "offline")
+          $("chips").append(btn(noMemory ? "本轮记忆已关闭" : "项目记忆 · " + s.memories.length,
+            "spark", () => memories(), "chip"));
         for (const f of s.files) {
           if (!noFiles && files.has(f.id))
             $("chips").append(
@@ -1464,7 +1489,7 @@ PAGE = r'''<!doctype html>
         const q = el("input"),
           hits = el("div", "", "stack"),
           only = check("仅当前项目", false);
-        q.placeholder = "搜索项目、资料正文和历史消息";
+        q.placeholder = "搜索项目、记忆、资料正文和历史消息";
         q.maxLength = 512;
         let version = 0,
           t;
@@ -1484,6 +1509,7 @@ PAGE = r'''<!doctype html>
                 const b = btn(h.title, h.file ? "file" : h.chat ? "chat" : "folder", async () => {
                   await go(h.project, h.chat || "");
                   if (h.file) await read(h.file);
+                  if (h.memory) memories(h.memory);
                 });
                 const p = s.projects.find((x) => x.id === h.project)?.name || "";
                 hits.append(b, el("small", p + "  " + h.text, "item"));
@@ -1512,6 +1538,96 @@ PAGE = r'''<!doctype html>
         l.append(sel);
         return l;
       }
+      on("desktopPrefs", async () => {
+        idle();
+        const loading = el("p", "正在读取桌面设置…");
+        show("快捷键与托盘", loading);
+        const settings = await api("desktop_settings");
+        if (modal.open && loading.isConnected) desktopSettings(settings);
+      });
+      function desktopSettings(data) {
+        const tray = check("在 Windows 通知区域显示 TokenFlow", data.tray),
+          hotkey = option("快速提问", [["", "关闭快捷键"], ...data.choices.map(k => [k, k])], data.hotkey),
+          status = el("p", data.notice || "设置仅在本机服务运行期间生效。", "dataNote"),
+          save = btn("应用桌面设置", "check", async () => {
+            save.disabled = true;
+            try {
+              const next = await api("desktop_save", { tray: tray.firstChild.checked, hotkey: hotkey.lastChild.value });
+              if (modal.open && save.isConnected) desktopSettings(next);
+            } finally { save.disabled = false; }
+          }, "solid");
+        status.setAttribute("role", "status");
+        tray.firstChild.disabled = hotkey.lastChild.disabled = save.disabled = !data.available;
+        show("快捷键与托盘", el("p", "快捷键会在默认浏览器打开最近项目的新对话。不会读取剪贴板或自动发送。"),
+          tray, hotkey, el("div", (data.tray_active ? "托盘已启用" : "托盘未启用") + " · " +
+            (data.hotkey_active ? "快捷键已注册" : "快捷键未注册")), status, save);
+      }
+      on("insights", async () => {
+        idle();
+        const loading = el("p", "正在汇总本机调用…");
+        show("用量与效率", loading);
+        const d = await api("efficiency");
+        if (!modal.open || !loading.isConnected) return;
+        const totals = el("div", "", "totals"), rows = el("div");
+        for (const [label, value] of [["服务报告 Token", d.complete ? d.tokens.toLocaleString() : "—"],
+          ["调用次数", d.calls], ["任务验收通过", d.passed + " / " + d.runs]]) {
+          const n = el("div");
+          n.append(el("strong", value), el("small", label));
+          totals.append(n);
+        }
+        for (const m of d.models) {
+          const row = el("div", "", "item"), line = el("div", "", "row"),
+            meter = el("div", "", "meter"), bar = el("div");
+          bar.style.width = (d.tokens ? 100 * m.tokens / d.tokens : 0) + "%";
+          meter.append(bar);
+          line.append(el("strong", m.model, "grow"), el("span", m.complete ? m.tokens.toLocaleString() + " Token" : "用量未知"));
+          row.append(line, meter, el("small", m.calls + " 次调用 · " + m.complete + " 次返回用量 · 累计 " +
+            (m.duration_ms / 1000).toFixed(1) + " 秒", "dataNote"));
+          rows.append(row);
+        }
+        const amount = Object.entries(d.costs).map(([k, v]) => Number(v.toPrecision(5)) + " " + k).join(" + ");
+        show("用量与效率", el("p", "本机最近 100 个已结束的跨模型分工任务 · 所有项目", "dataNote"),
+          totals, el("p", "改派 " + d.retries + " 次 · 复用 " + d.reused + " 个步骤"),
+          el("p", amount ? "有报价部分约 " + amount + "，覆盖 " + d.priced + " / " + d.calls + " 次调用。" : "暂无可估算的费用。"),
+          el("p", "仅汇总有完整输入和输出用量的 " + d.complete + " 次调用。价格来自运行时单价，实际费用以服务账单为准。", "dataNote"),
+          el("h3", d.models.length ? "各模型用量" : "尚无分工记录", "subhead"), rows,
+          el("p", d.models.length ? "同名模型合并展示。并行步骤的累计耗时可能超过任务用时。" :
+            "在对话框选择「自动 · 跨模型分工」，完成一次任务后回到这里。", "dataNote"),
+          btn("调度设置", "sliders", () => routingSettings()));
+      });
+      async function rateSteps(message) {
+        idle();
+        const meta = message.meta, run_id = meta.workflow_id;
+        const rows = el("div");
+        show("评价分工", el("p", "评价仅在本机影响该模型对同类、相近输入长度任务的排序。再次点击可撤回。", "dataNote"), rows);
+        let working = false;
+        async function update(args = {}) {
+          if (working) return;
+          working = true;
+          try {
+            const d = await api("routing_feedback", {run_id, ...args});
+            if (!modal.open || !rows.isConnected) return;
+            rows.replaceChildren();
+            if (!d.items.length) rows.append(el("p", "这次任务没有可评价的新执行步骤。"));
+            for (const item of d.items) {
+              const step = item.index === -1 ? null : meta.workflow_steps?.[item.index],
+                row = el("section", "", "item"), buttons = el("div", "", "row actions"),
+                excerpt = el("details");
+              excerpt.append(el("summary", step?.instruction || "查看回答"), el("div", step?.output || message.content, "wrap"));
+              row.append(el("strong", [item.model, item.kind, item.group].join(" · ")), excerpt, buttons);
+              for (const [vote, label] of [[1, "有帮助"], [-1, "需改进"]]) {
+                const active = item.vote === vote;
+                const b = btn(label, vote === 1 ? "check" : "x",
+                  () => update({ index: item.index, vote: active ? 0 : vote }), "vote");
+                b.setAttribute("aria-pressed", String(active));
+                buttons.append(b);
+              }
+              rows.append(row);
+            }
+          } finally { working = false; }
+        }
+        await update();
+      }
       on("routing", () => routingSettings());
       async function routingSettings(back) {
         idle();
@@ -1530,6 +1646,8 @@ PAGE = r'''<!doctype html>
           hint = el("small"),
           flags = el("div", "", "flags"),
           failover = check("额度不足、服务不可用或规划格式错误时自动改派", data.failover),
+          parallel = check("并行执行互不依赖的步骤", data.parallel),
+          explore = check("允许在接近的候选中探索样本较少的模型", data.explore),
           managed = check("允许按需加载本地模型", data.allow_managed),
           head = el("div", "", "sectionHead"),
           bar = el("div", "", "bar"),
@@ -1544,12 +1662,14 @@ PAGE = r'''<!doctype html>
             manual: "沿用规划器的分配，额度不足时停止，不自动改派。",
           }[value];
           failover.hidden = value === "manual";
+          explore.hidden = !["balanced", "quality"].includes(value);
         }
         strategy.lastChild.onchange = explain;
         explain();
         top.append(strategy, currency);
         managed.append(el("small", "评估任务规模和电脑负载后，再决定是否启动本机 Ollama 或 FreeToken。"));
-        flags.append(failover, managed);
+        explore.append(el("small", "只影响已授权模型的排序，不增加调用。自动验收与人工评价分开统计。"));
+        flags.append(failover, parallel, explore, managed);
         panel.append(top, hint, flags, head,
           el("small", "手工额度按渠道共用，留空表示不设限，填 0 暂停分配。输入与输出单价请成对填写或同时留空。"),
           el("small", "仅同步已启用的数据源。自动同步会访问对应服务，兼容接口读取已保存连接的 /models。"));
@@ -1617,7 +1737,7 @@ PAGE = r'''<!doctype html>
         let dirty = false, working = false;
         const refresh = btn("立即同步", "down", () => update("routing_refresh", "已检查同步来源，详情见各渠道。")),
           reset = btn("清空学习记录", "trash", () => {
-            if (confirm("清空全部模型的任务表现统计？此操作无法撤销。"))
+            if (confirm("清空全部模型的验收、输出长度统计和人工评价？此操作无法撤销。"))
               return update("routing_reset", "学习记录已清空。");
           }, "reset"),
           save = btn("保存设置", "check", () => update("routing_save", "调度设置已保存。"), "solid"),
@@ -1645,6 +1765,7 @@ PAGE = r'''<!doctype html>
             if (action === "routing_save") {
               payload = {strategy: strategy.lastChild.value, currency: currency.lastChild.value,
                 allow_managed: managed.firstChild.checked, failover: failover.firstChild.checked,
+                parallel: parallel.firstChild.checked, explore: explore.firstChild.checked,
                 channels: rows.map(read => read())};
               if (payload.currency !== data.currency &&
                   payload.channels.some(c => c.models.some(m => m.input != null || m.output != null)) &&
@@ -1811,6 +1932,7 @@ PAGE = r'''<!doctype html>
       for (const id of ["model", "effort", "pick"]) on(id, choose);
       on("strategy", () => {
         const skip = check("不检索项目资料（仍含历史、偏好和所选模板样式）", noFiles),
+          skipMemory = check("不带入项目记忆", noMemory),
           m = option(
             "资料与历史对话",
             [
@@ -1822,10 +1944,12 @@ PAGE = r'''<!doctype html>
           r = check("本地模型精选原文", refine);
         m.lastChild.onchange = () => (r.firstChild.disabled = provider === "smart" || m.lastChild.value === "full");
         m.lastChild.onchange();
+        skipMemory.hidden = !s.memories?.length;
         show(
           "上下文与端云协作",
           m,
           skip,
+          skipMemory,
           r,
           el(
             "p",
@@ -1839,6 +1963,7 @@ PAGE = r'''<!doctype html>
             () => {
               mode = m.lastChild.value;
               noFiles = skip.firstChild.checked;
+              noMemory = skipMemory.firstChild.checked;
               refine = r.firstChild.checked;
               modal.close();
               paint();
@@ -1847,6 +1972,73 @@ PAGE = r'''<!doctype html>
           ),
         );
       });
+      function memories(focusId) {
+        idle();
+        const all = s.memories || [], list = el("div"),
+          skip = check("在当前对话中不带入项目记忆", noMemory);
+        skip.firstChild.onchange = () => { noMemory = skip.firstChild.checked; paint(); };
+        let selected;
+        for (const item of all) {
+          const row = el("div", "", "item"), tools = el("div", "", "row actions");
+          tools.append(el("span", item.pinned ? "固定" : "按相关性", "grow"),
+            btn("编辑", "edit", () => editMemory(item)),
+            btn("删除", "trash", async () => {
+              idle();
+              if (!confirm("删除这条项目记忆？已发送的对话和已有备份仍会保留原内容。")) return;
+              const project = s.project;
+              const result = await api("memory_delete", {project, id: item.id, confirm: true});
+              if (s.project !== project) return;
+              s.memories = result.memories;
+              paint();
+              if (modal.open && list.isConnected) memories();
+            }));
+          row.append(el("div", item.text, "wrap"), tools);
+          if (focusId === item.id) selected = row;
+          list.append(row);
+        }
+        const add = btn("添加记忆", "plus", () => editMemory({}), "solid");
+        add.disabled = all.length >= 40;
+        show("项目记忆 · " + projectName(),
+          el("p", "固定的记忆随每次生成带入，其他记忆按相关性最多带入 3 条。发送前可核对内容。本地检索不使用记忆。", "dataNote"),
+          skip, add, el("small", "  " + all.length + " / 40"), list);
+        if (selected) {
+          selected.style.background = "var(--active)";
+          selected.scrollIntoView({block:"center"});
+        }
+      }
+      function editMemory(item) {
+        idle();
+        const field = el("textarea", "", "memoryText"), count = el("small"),
+          pin = check("固定到每次生成", !!item.pinned), bar = el("div", "", "row");
+        field.rows = 6;
+        field.placeholder = "例如，项目代号云杉，内部试用日期为 3 月 2 日。";
+        field.value = item.text || "";
+        const save = btn("保存记忆", "check", async () => {
+          idle();
+          save.disabled = true;
+          const project = s.project;
+          try {
+            const result = await api("memory_save", {
+              project, id: item.id, text: field.value.trim(), pinned: pin.firstChild.checked,
+            });
+            if (s.project !== project) return;
+            s.memories = result.memories;
+            paint();
+            if (modal.open && field.isConnected) memories(item.id);
+          } finally { save.disabled = false; }
+        }, "solid");
+        field.oninput = () => {
+          const n = Array.from(field.value.trim()).length;
+          count.textContent = n + " / 500";
+          save.disabled = n < 1 || n > 500;
+        };
+        field.oninput();
+        count.className = "grow";
+        bar.append(count, save);
+        show(item.id ? "编辑项目记忆" : "添加项目记忆",
+          el("p", "请核对事实并移除敏感信息。记忆会随项目备份，也可能提供给你选定的外部模型。", "dataNote"), field, pin, bar);
+        field.focus();
+      }
       function preferences(text) {
         const input = el("textarea");
         input.value = text ?? s.instructions ?? "";
@@ -1872,6 +2064,10 @@ PAGE = r'''<!doctype html>
         );
         show(
           "项目偏好 · " + projectName(),
+          btn("项目记忆 · " + (s.memories?.length || 0), "spark", () => {
+            if (input.value !== (text ?? s.instructions ?? "") && !confirm("放弃尚未保存的偏好修改？")) return;
+            memories();
+          }),
           el(
             "p",
             "保存后将替换当前偏好，后续生成时随上下文提供给模型。请检查内容并移除敏感信息。留空保存可清除。",
@@ -2217,28 +2413,43 @@ PAGE = r'''<!doctype html>
           mode,
           refine,
           no_files: noFiles,
+          no_memory: noMemory,
           files: [...files],
           template,
         };
       }
-      on("preview", async () => {
+      on("preview", () => previewMessage(false));
+      async function previewMessage(sending) {
         idle();
         if (provider === "smart") return previewWorkflow(true);
         const p = payload();
-        show("预览上下文", el("p", "正在本机检索…"));
+        const loading = el("p", "正在本机检索…");
+        show("预览上下文", loading);
         const d = await api("preview", p);
-        if (!modal.open || $("heading").textContent !== "预览上下文") return;
+        if (!modal.open || !loading.isConnected) return;
+        const confirmSend = () => {
+          if (JSON.stringify(payload()) !== JSON.stringify(p)) throw Error("内容已变化，请重新预览。");
+          modal.close();
+          return submit({ ...p, memory_confirmation: d.memory_confirmation });
+        };
+        if (sending && !d.memory_confirmation && !d.meta.over_budget) return confirmSend();
+        const proceed = btn("确认并发送", "up", confirmSend, "solid");
+        proceed.disabled = !!d.meta.over_budget;
+        proceed.hidden = !d.memory_confirmation;
         show(
-          "预览上下文",
+          d.memory_confirmation ? "确认本轮项目记忆" : "预览上下文",
           el(
             "p",
-            "本次预览未调用模型。以下为问题与候选上下文，精选可能进一步缩短内容。服务还可能加入自身指令。",
+            d.memory_confirmation ? "将向 " + current().name + " · " + model + " 提交下方问题与材料，含 " +
+              d.meta.memory_count + " 条项目记忆。可在「上下文与端云协作」中关闭记忆。" :
+              "本次预览未调用模型。以下为问题与候选上下文，精选可能进一步缩短内容。服务还可能加入自身指令。",
             "muted",
           ),
           details(d.meta),
           el("div", p.text + "\n\n" + d.content, "wrap"),
+          proceed,
         );
-      });
+      }
       const liveStage = el("p", "", "muted"),
         liveText = el("div", "", "message prose");
       liveStage.id = "liveStage";
@@ -2279,7 +2490,32 @@ PAGE = r'''<!doctype html>
         } else toast("任务已结束或尚未开始，请检查结果。");
       });
       on("workflow", () => previewWorkflow(false));
-      async function previewWorkflow(dynamic, ids) {
+      function resumeTask(message) {
+        idle();
+        const last = s.messages[s.messages.indexOf(message) - 1];
+        if (last?.role !== "user") throw Error("无法定位原始提问，请重新提交。");
+        if (promptBox.value.trim() && promptBox.value.trim() !== last.content &&
+            !confirm("使用原提问替换当前输入框中的草稿？")) return;
+        const args = message.meta.resume_args;
+        promptBox.value = last.content;
+        resize();
+        if ((noMemory && !args.no_memory) || (noFiles && !args.no_files) || (args.template || "") !== template ||
+            JSON.stringify(args.files || []) !== JSON.stringify([...files])) {
+          const previous = btn("预览原任务范围", "eye", () => previewPrevious());
+          show("核对续跑范围",
+            el("p", "原任务使用的资料、记忆或模板范围与当前选择不同。续跑将使用原任务的范围，确认前不会提交给模型。"),
+            previous, btn("按当前范围从头预览", "edit", () => previewWorkflow(true, undefined, {restart: true})));
+          return;
+        }
+        return previewPrevious();
+        function previewPrevious() {
+          return previewWorkflow(true, args.smart_ids, {
+            resume_id: message.meta.resume_id, mode: args.mode, files: args.files, no_files: args.no_files,
+            no_memory: !!args.no_memory, template: args.template,
+          });
+        }
+      }
+      async function previewWorkflow(dynamic, ids, resume = {}) {
         idle();
         const title = dynamic ? "跨模型自动分工" : "自动分工 · 固定角色";
         const settings = el("a", "配置角色、连接与预算，查看任务记录 ↗");
@@ -2287,7 +2523,7 @@ PAGE = r'''<!doctype html>
         settings.target = "_blank";
         settings.rel = "noopener";
         const routing = btn("调度设置", "sliders", () => routingSettings(() =>
-          previewWorkflow(true, selected().length ? selected() : ids)));
+          previewWorkflow(true, selected().length ? selected() : ids, resume)));
         routing.hidden = !dynamic;
         const choices = el("div", "", "routeChoices");
         const selected = () => Array.from(choices.querySelectorAll("input:checked"), i => i.value);
@@ -2295,7 +2531,7 @@ PAGE = r'''<!doctype html>
           show(title, el("p", "先在对话框写下任务，再预览分工与起始材料。确认运行后，结果写回当前对话。"), routing, settings);
           return;
         }
-        const original = payload(), p = { ...original, smart: dynamic };
+        const original = payload(), p = { ...original, ...resume, smart: dynamic };
         if (ids) p.smart_ids = ids;
         const loading = el("p", dynamic ? "正在核对候选模型、额度与起始材料…" : "正在本机整理材料…");
         show(title, loading, settings);
@@ -2306,6 +2542,8 @@ PAGE = r'''<!doctype html>
           if (!modal.open || !loading.isConnected) return;
           loading.remove();
           body.prepend(routing);
+          if (resume.resume_id) body.prepend(btn("按当前范围从头预览", "edit", () =>
+            previewWorkflow(true, undefined, {restart: true})));
           throw e;
         }
         if (!modal.open || !loading.isConnected) return;
@@ -2319,13 +2557,15 @@ PAGE = r'''<!doctype html>
         });
         start.id = "workflowRun";
         start.disabled = !!d.meta.over_budget || !d.confirmation;
-        const refresh = btn("更新分工预览", "eye", () => previewWorkflow(true, selected()));
+        const refresh = btn("更新分工预览", "eye", () => previewWorkflow(true, selected(), { ...resume, resume_id: undefined }));
         refresh.hidden = true;
         if (dynamic) {
           const heading = el("div", "", "row");
           heading.append(el("strong", "本轮允许使用的模型", "grow"), routing);
           choices.append(heading);
           if (d.routing_notes?.length) choices.append(el("div", d.routing_notes.join("\n"), "hint"));
+          if (d.resume_id) choices.append(btn("放弃复用，从头预览", "edit", () =>
+            previewWorkflow(true, selected(), { ...resume, restart: true, resume_id: undefined })));
           choices.append(el("small", "只勾选允许接收本次材料的模型。可在结果中查看实际分配。"));
           for (const c of candidates) {
             const row = check(c.label, c.selected);
@@ -2357,7 +2597,8 @@ PAGE = r'''<!doctype html>
           el("div", d.meta.steps.join("\n"), "wrap"),
           materials, d.meta.over_budget ? el("p", "材料超过输入限制，请缩小范围或调整预算。") : start);
       }
-      on("send", () => provider === "smart" ? previewWorkflow(true) : submit(payload()));
+      on("send", () => provider === "smart" ? previewWorkflow(true) :
+        provider !== "offline" && s.memories?.length && !noMemory ? previewMessage(true) : submit(payload()));
       async function submit(p) {
         idle();
         pending = p.request_id = crypto.randomUUID();
@@ -2427,14 +2668,17 @@ PAGE = r'''<!doctype html>
         }
       });
       guard(async () => {
-        const last = JSON.parse(sessionStorage.getItem("tf-view") || "[]");
+        const quick = location.hash === "#quick";
+        const last = quick ? [localStorage.getItem("tf-latest-project") || "default", ""] :
+          JSON.parse(sessionStorage.getItem("tf-view") || "[]");
+        if (quick) history.replaceState(null, "", location.pathname);
         try {
           await load(...last);
         } catch (e) {
           if (!last.length) throw e;
           await load("", "");
         }
-        if (!mobile()) promptBox.focus();
+        if (quick || !mobile()) promptBox.focus();
       })();
     </script>
   </body>

@@ -2,12 +2,74 @@
 
 import base64
 import json
+import math
+import os
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+def verify_desktop(call):
+    """Only for smoke_studio's isolated, fresh settings database. Never send keystrokes."""
+    state = call("desktop_settings")
+    assert not state["tray"] and not state["hotkey"]
+    assert not state["tray_active"] and not state["hotkey_active"]
+    if os.name != "nt":
+        assert not state["available"] and state["notice"]
+        return
+    assert state["available"] and state["choices"]
+    try:
+        # RegisterHotKey refuses occupied combinations. Do not disturb their owners.
+        for key in reversed(state["choices"]):
+            live = call("desktop_save", tray=True, hotkey=key)
+            assert live["tray"] and live["hotkey"] == key
+            if live["hotkey_active"]:
+                break
+            assert live["notice"]
+        assert call("desktop_settings") == live
+        if not (live["tray_active"] and live["hotkey_active"]):
+            assert live["notice"]
+            if not os.environ.get("CI"):
+                assert live["tray_active"], live["notice"]
+                assert live["hotkey_active"] or "占用" in live["notice"]
+    finally:
+        off = call("desktop_save", tray=False, hotkey="")
+        assert not off["tray_active"] and not off["hotkey_active"] and not off["notice"]
+        assert call("desktop_settings") == state
+    print(
+        "PASS packaged desktop settings and cleanup",
+        f"tray_active={live['tray_active']} hotkey_active={live['hotkey_active']}",
+    )
+
+
+def verify_insights(call, before, run_id, fallback, cheap, rate):
+    summary = call("efficiency")
+    delta = {"runs": 1, "passed": 1, "retries": 1, "calls": 3, "complete": 2, "tokens": 184, "priced": 2}
+    assert all(summary[k] - before[k] == value for k, value in delta.items())
+    cost = summary["costs"]["USD"] - before["costs"].get("USD", 0)
+    assert math.isclose(cost, 2 * (80 * rate + 12 * rate * 2) / 1e6)
+    groups = {row["model"]: row for row in summary["models"]}
+    assert groups[fallback]["calls"] == 2 and groups[fallback]["tokens"] == 184
+    assert groups[cheap]["calls"] == 1 and groups[cheap]["complete"] == 0
+    items = call("routing_feedback", run_id=run_id)["items"]
+    assert "ALPHA-829" not in json.dumps([summary, items])
+    # Only the successful executor is rateable. The quota rejection and reviewer are not.
+    assert len(items) == 1 and items[0]["model"] == fallback and items[0]["vote"] == 0
+    for vote in (1, -1, 0):
+        expected = [dict(items[0], vote=vote)]
+        saved = call("routing_feedback", run_id=run_id, index=items[0]["index"], vote=vote)
+        assert saved["items"] == expected == call("routing_feedback", run_id=run_id)["items"]
+        row = next(r for r in call("routing_settings")["channels"] if r["id"] == fallback)
+        stats = row["models"][0]["stats"]
+        if vote:
+            assert "人工" in stats and stats.endswith("1/1" if vote == 1 else "0/1")
+        else:
+            assert "人工" not in stats
+    print("PASS packaged model usage, priced calls, feedback replacement and withdrawal")
+
+
 def verify(call):
+    verify_desktop(call)
     fallback, cheap = "adaptive-backup", "adaptive-cheap"
     rates = {fallback: 9, cheap: 1}
     catalogs, attempts = [], []
@@ -126,6 +188,7 @@ def verify(call):
             assert len(task["smart_ids"]) == 2
             preview = call("workflow_preview", **task)
             assert not attempts
+            before = call("efficiency")
             result = call("workflow_send", **task, confirmation=preview["confirmation"])
             assert attempts == [(cheap, False), (fallback, False), (fallback, True)], attempts
             assert result["meta"]["workflow_status"] == "completed"
@@ -133,6 +196,7 @@ def verify(call):
             after = {row["id"]: row for row in call("routing_settings")["channels"]}
             assert after[fallback]["quota"] == 50000 - 2 * 92
             assert "1/1" in after[fallback]["models"][0]["stats"]
+            verify_insights(call, before, result["meta"]["workflow_id"], fallback, cheap, rates[fallback])
             print(
                 "PASS packaged live catalog fixture, cost routing, HTTP 402 failover, review, quota and learning"
             )
