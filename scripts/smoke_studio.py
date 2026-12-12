@@ -210,6 +210,8 @@ def test(exe, root):
             print("PASS packaged Codex inference")
         from smoke_handoff import verify
         verify(call)
+        from smoke_checkpoints import verify as verify_checkpoints
+        verify_checkpoints(call)
         from smoke_adaptive import verify as verify_adaptive
         verify_adaptive(call)
     finally:

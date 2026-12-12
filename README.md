@@ -1,4 +1,4 @@
-# TokenFlow 1.1
+# TokenFlow 1.5.0
 
 **Send less context, switch models mid-conversation, and delegate multi-step work.**
 
@@ -12,6 +12,15 @@ TokenFlow runs a project workspace on your computer. Search your files without a
 2. Create a project, add a document, and ask a question. Local retrieval returns passages and sources without an API key.
 3. For generation, configure your own providers in Settings / Classic Console. Bring your own model weights, accounts and quotas.
 4. Use the power button to stop the service. Closing a browser tab leaves the service running.
+
+## What changed in 1.5.0
+
+Compare two bids against a budget and a deadline. Pin those constraints in project memory, then ask for separate extractions and a recommendation. After you review the model pool and material, up to two independent steps can run concurrently. A failed branch can resume from a reviewed checkpoint. If only the reviewer was unavailable, retry the review with the saved candidate.
+
+- Manage project memories in 项目偏好与记忆. Pin a fact or let keyword matching select it. Review included memories before generation.
+- Use 评价分工 to rate individual execution steps. The router separates explicit ratings by task type and input size. Optional exploration stays within the approved pool.
+- Open 用量与效率 for reported token totals and partial cost estimates. The keyboard button near the power control opens the optional Windows tray and quick-entry settings.
+- See the [release and benchmark guide](docs/release-1.5.md) for limits and paired offline replay.
 
 ## Three ways to work
 
@@ -56,7 +65,7 @@ Keep the service on loopback. Project backups are unencrypted. Review data befor
 
 The console's primary action now submits a task to a bounded workflow: local
 file reading and statistics, optional configured-model classification/summary,
-model planning, sequential model/Harness assignment, and result acceptance.
+model planning, dependency-aware assignment and result acceptance.
 Pure supported counting/statistics requests complete without any model call.
 Explicit bounded integer-return queries over simple Python functions can also
 complete by static interpretation, without executing source. Unsupported or
@@ -495,7 +504,7 @@ Running tasks show the current stage, elapsed time, a spinner and an indetermina
 
 The workbench offers hybrid, local-only and configured-role policies, with a no-model dispatch preview before submission. Simplified connection controls assign preparation and complex work; advanced controls retain separate planner/executor/reviewer choices. Existing saved roles remain intact; older settings retain configured-role behavior until another policy is selected.
 
-Plans support up to four sequential steps with `id`, `depends_on`, `input_scope` (`source`, `dependencies`, `both`) and `expected_output`. Each step receives its requested source and prerequisite outputs rather than every earlier result. Legacy plans remain readable. Final acceptance retains the original source; summaries are planning aids. Actual location, dependencies, duration, intermediate output and escalation appear in the result panel.
+Plans support up to four steps with `id`, `depends_on`, `input_scope` (`source`, `dependencies`, `both`) and `expected_output`. Each step receives its requested source and prerequisite outputs. Legacy plans remain readable. Final acceptance retains the original source. Actual location, dependencies, duration, intermediate output and escalation appear in the result panel.
 
 A failed local model step can escalate once to the configured complex executor when hybrid mode and the remaining call/token budget permit, while reserving acceptance. Failed calls and escalation count toward usage. Cloud failures preserve partial results without labelling them final completion. Local-only mode rejects cloud connections and native Harnesses; deterministic tasks still need no model. Location follows saved connection metadata; native execution and hidden usage remain explicitly uncertain.
 
