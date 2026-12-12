@@ -38,6 +38,10 @@ def dispatch(action, data):
     from studio_store import StudioStore
 
     store = StudioStore()
+    if action == "clear_results":
+        if not data.get("project") or data.get("confirm") is not True:
+            raise ValueError("请先确认清除当前项目的复用记录")
+        return store.clear_results(data["project"])
     if action in ("workflow_preview", "workflow_send"):
         from studio_workflow import dispatch as workflow
 

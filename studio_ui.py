@@ -796,6 +796,13 @@ PAGE = r'''<!doctype html>
       #desktopPrefs{flex:none}
       .routeChoices label:not([hidden]){padding:8px 2px;margin:0;border-bottom:1px solid var(--line)}
       .routeChoices label:last-child{border-bottom:0}
+      .runPlan{background:var(--rail);border-radius:13px;padding:14px 16px;margin:12px 0;overflow-wrap:anywhere}
+      .runPlan strong{font-size:16px;color:var(--blue)}
+      .runPlan p{margin:5px 0 9px}
+      .runPlan details{padding:6px 0}
+      .runPlan .wrap{max-height:220px;overflow:auto}
+      .runPlan button{background:var(--active);color:var(--blue);margin:4px 6px 0 0;max-width:100%}
+      .runPlan summary{cursor:pointer}
       .routeChoices .hint{background:var(--active);color:var(--blue);border-radius:10px;padding:10px 12px;margin:8px 0;white-space:pre-line;font-size:13px}
       @media(max-width:760px){.routing .bar{bottom:-16px}}
       @media(max-width:520px){
@@ -1202,7 +1209,7 @@ PAGE = r'''<!doctype html>
         const label =
           m.provider === "offline" ? "本地检索" : [m.provider, m.model, m.effort].filter(Boolean).join(" · ");
         const metrics = m.workflow_metrics;
-        const receipt = metrics?.model_count > 0
+        const receipt = metrics?.model_calls === 0 ? "0 次模型调用" : metrics?.model_count > 0
           ? metrics.model_count + " 个模型 · " + metrics.model_calls + " 次调用" +
             (metrics.parallel_batches ? " · " + metrics.parallel_batches + " 组并行" : "") +
             (metrics.reused_steps ? " · 复用 " + metrics.reused_steps + " 步" : metrics.candidate_reused ? " · 仅复核" : "") +
@@ -1570,7 +1577,7 @@ PAGE = r'''<!doctype html>
         if (!modal.open || !loading.isConnected) return;
         const totals = el("div", "", "totals"), rows = el("div");
         for (const [label, value] of [["服务报告 Token", d.complete ? d.tokens.toLocaleString() : "—"],
-          ["调用次数", d.calls], ["任务验收通过", d.passed + " / " + d.runs]]) {
+          ["调用次数", d.calls], ["标准任务通过验收", d.passed + " / " + (d.reviewed ?? d.runs)]]) {
           const n = el("div");
           n.append(el("strong", value), el("small", label));
           totals.append(n);
@@ -1587,13 +1594,19 @@ PAGE = r'''<!doctype html>
         }
         const amount = Object.entries(d.costs).map(([k, v]) => Number(v.toPrecision(5)) + " " + k).join(" + ");
         show("用量与效率", el("p", "本机最近 100 个已结束的跨模型分工任务 · 所有项目", "dataNote"),
-          totals, el("p", "改派 " + d.retries + " 次 · 复用 " + d.reused + " 个步骤"),
+          totals, el("p", "本机计算 " + (d.calculate || 0) + " 次 · 单步生成 " + (d.direct || 0) + " 次 · 整答复用 " + (d.reuse || 0) + " 次"),
+          el("p", "改派 " + d.retries + " 次 · 复用 " + d.reused + " 个步骤"),
           el("p", amount ? "有报价部分约 " + amount + "，覆盖 " + d.priced + " / " + d.calls + " 次调用。" : "暂无可估算的费用。"),
           el("p", "仅汇总有完整输入和输出用量的 " + d.complete + " 次调用。价格来自运行时单价，实际费用以服务账单为准。", "dataNote"),
           el("h3", d.models.length ? "各模型用量" : "尚无分工记录", "subhead"), rows,
           el("p", d.models.length ? "同名模型合并展示。并行步骤的累计耗时可能超过任务用时。" :
             "在对话框选择「自动 · 跨模型分工」，完成一次任务后回到这里。", "dataNote"),
-          btn("调度设置", "sliders", () => routingSettings()));
+          btn("调度设置", "sliders", () => routingSettings()),
+          btn("清除当前项目的复用记录", "trash", async () => {
+            if (!confirm("清除当前项目已保存的答案和分份提取索引？对话、任务记录和断点仍会保留。")) return;
+            const result = await api("clear_results", { project: s.project, confirm: true });
+            toast("已清除 " + result.cleared + " 条复用索引");
+          }));
       });
       async function rateSteps(message) {
         idle();
@@ -2512,6 +2525,7 @@ PAGE = r'''<!doctype html>
           return previewWorkflow(true, args.smart_ids, {
             resume_id: message.meta.resume_id, mode: args.mode, files: args.files, no_files: args.no_files,
             no_memory: !!args.no_memory, template: args.template,
+            incremental: !!args.incremental, force_review: !!args.force_review,
           });
         }
       }
@@ -2544,19 +2558,67 @@ PAGE = r'''<!doctype html>
           body.prepend(routing);
           if (resume.resume_id) body.prepend(btn("按当前范围从头预览", "edit", () =>
             previewWorkflow(true, undefined, {restart: true})));
+          if (resume.incremental) body.prepend(btn("返回普通分工", "edit", () => previewWorkflow(true, ids)));
           throw e;
         }
         if (!modal.open || !loading.isConnected) return;
         const candidates = dynamic ? d.candidates || [] : [];
-        const start = btn("按此配置运行", "up", async () => {
+        const calculate = d.task_path === "calculate", direct = d.task_path === "direct";
+        const runPreview = async (reuse = false) => {
           idle();
           if (JSON.stringify(payload()) !== JSON.stringify(original)) throw Error("任务已变化，请重新预览。");
           if (!d.confirmation || start.disabled) throw Error("请先更新分工预览。");
           modal.close();
-          await submit({ ...p, confirmation: d.confirmation });
-        });
+          await submit(reuse ? { ...p, reuse_id: d.reuse.id, confirmation: d.reuse.confirmation }
+            : { ...p, confirmation: d.confirmation });
+        };
+        const start = btn(calculate ? "在本机计算" : direct ? "直接生成" : d.reuse ?
+          (d.parts ? "重新合并并验收" : "重新生成并验收") : "按此配置运行", "up", () => runPreview());
         start.id = "workflowRun";
         start.disabled = !!d.meta.over_budget || !d.confirmation;
+        const plan = el("div", "", "runPlan");
+        plan.hidden = !dynamic;
+        if (calculate) {
+          plan.append(el("strong", "本机计算 · 0 次模型调用"),
+            el("p", "只处理算式，不读取项目资料或对话历史，也不启动本地模型。"));
+          show(title, plan, el("div", p.text, "wrap"), start);
+          return;
+        }
+        const revise = changes => previewWorkflow(true, selected(), { ...resume, ...changes });
+        if (dynamic) {
+          plan.append(el("strong", direct ? "单步生成 · 预计 1 次调用" : d.parts ? "按份提取 · 合并验收" :
+            d.resume_id ? "从断点继续" : "标准分工 · 独立验收"),
+            el("p", (d.route_reason || "按需规划并验收。") + (direct ? "渠道失败时可能改派。" : ""), "dataNote"));
+          if (direct) plan.append(btn("增加独立验收", "check", () => revise({force_review:true})));
+          if (d.parts) {
+            for (const item of d.parts) {
+              if (!item.reused) {
+                plan.append(el("div", item.name + (d.resume_id ? " · 见断点计划" : " · 重新提取")));
+                continue;
+              }
+              const part = el("details");
+              part.append(el("summary", item.name + " · 复用提取结果"), el("div", item.output, "wrap"));
+              plan.append(part);
+            }
+            if (!d.resume_id) plan.append(btn("返回普通分工", "edit", () => revise({incremental:false})));
+          } else if (!d.resume_id && !p.no_files && s.files.some(f => f.id !== p.template)) {
+            plan.append(btn("按份提取", "eye", () => revise({incremental:true})),
+              el("p", "适合反复修订的 1–3 份资料。首次逐份提取，再次处理只重提变动部分。每次合并后均用全文验收。", "dataNote"));
+          }
+          if (d.reuse) {
+            const previous = el("details");
+            previous.append(el("summary", "查看已验收答案 · " + new Date(d.reuse.at * 1000).toLocaleString()),
+              el("div", d.reuse.answer, "wrap"));
+            const reuse = btn("沿用原答案 · 0 次调用", "check", () => runPreview(true));
+            reuse.id = "workflowReuse";
+            reuse.disabled = start.disabled;
+            plan.append(previous, el("p", "原任务调用 " + d.reuse.previous_calls + " 次" +
+              (d.reuse.previous_tokens != null ? "，服务报告 " + d.reuse.previous_tokens + " Token" : "") +
+              "。沿用时不会重新验收或外发材料。", "dataNote"), reuse);
+          }
+          if (!d.resume_id && !p.skip_reuse && (d.reuse || d.parts?.some(x => x.reused)))
+            plan.append(btn("本轮全部重做", "edit", () => revise({skip_reuse:true})));
+        }
         const refresh = btn("更新分工预览", "eye", () => previewWorkflow(true, selected(), { ...resume, resume_id: undefined }));
         refresh.hidden = true;
         if (dynamic) {
@@ -2578,6 +2640,7 @@ PAGE = r'''<!doctype html>
             const dirty = JSON.stringify(selected()) !== initial;
             refresh.hidden = !dirty;
             refresh.disabled = !selected().length;
+            plan.hidden = dirty;
             start.disabled = dirty || refresh.disabled || !!d.meta.over_budget || !d.confirmation;
             start.hidden = dirty;
           };
@@ -2588,6 +2651,7 @@ PAGE = r'''<!doctype html>
         materials.append(el("summary", "展开本次任务与起始材料"), el("div", p.text + "\n\n" + d.content, "wrap"));
         const routes = d.routes.filter(line => !candidates.some(c => line === c.id + " · " + c.label));
         show(title,
+          plan,
           el("p", d.mode + " · 最多 " + d.max_calls + " 次阶段调用。" +
             (dynamic ? "" : "本次使用经典控制台的固定角色配置，独立于对话框的模型选择和精选开关。")),
           choices, refresh, el("div", routes.join("\n"), "wrap"), settings,

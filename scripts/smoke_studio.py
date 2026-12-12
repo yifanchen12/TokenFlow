@@ -212,6 +212,8 @@ def test(exe, root):
         verify(call)
         from smoke_checkpoints import verify as verify_checkpoints
         verify_checkpoints(call)
+        from smoke_smart17 import verify as verify_smart17
+        verify_smart17(call)
         from smoke_adaptive import verify as verify_adaptive
         verify_adaptive(call)
     finally:

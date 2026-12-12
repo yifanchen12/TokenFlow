@@ -310,6 +310,21 @@ def votes(db, key):
     return result
 
 
+def vote_id(identity, index):
+    return hashlib.sha256(f"{identity}/{index}".encode()).hexdigest()[:32]
+
+
+def disapproved(db, run):
+    indices = {s["id"]: i for i, s in enumerate(run.get("step_results", []))}
+    for call in run["calls"]:
+        if call.get("routing_key") and call["purpose"] in ("executor", "model_step"):
+            key = "votes/" + call["routing_key"]
+            entry = _get(db, key, {}).get(vote_id(run["id"], indices.get(call["step_id"], -1)))
+            if entry and not entry[-1]:
+                return True
+    return False
+
+
 def feedback_api(data):
     """Only completed executions can be rated. Never accept routing labels from the UI."""
     from runtime_config import RuntimeConfig
@@ -349,7 +364,7 @@ def feedback_api(data):
                 continue
             key = "votes/" + c["routing_key"]
             entries = _get(db, key, {})
-            token = hashlib.sha256(f"{identity}/{index}".encode()).hexdigest()[:32]
+            token = vote_id(identity, index)
             size = input_group(c["estimated_input_tokens"])
             if action and selected == index:
                 entries.pop(token, None)
@@ -371,18 +386,24 @@ def efficiency():
 
     store = RuntimeConfig()
     grouped, costs = {}, {}
-    summary = dict(runs=0, passed=0, calls=0, retries=0, reused=0, priced=0, complete=0, tokens=0)
+    summary = dict(runs=0, passed=0, calls=0, retries=0, reused=0, priced=0, complete=0, tokens=0,
+                   calculate=0, direct=0, reuse=0, reviewed=0)
     with store.connect() as db:
         rows = db.execute("""
             SELECT json_extract(data,'$.metrics'), json_extract(data,'$.calls'),
-                   json_extract(data,'$.status')
+                   json_extract(data,'$.status'), json_extract(data,'$.task_path'),
+                   json_extract(data,'$.acceptance.status')
             FROM runs WHERE json_type(data,'$.metrics.model_count') IS NOT NULL
             ORDER BY updated DESC LIMIT 100
         """)
-        for raw_metrics, raw_calls, status in rows:
+        for raw_metrics, raw_calls, status, path, verdict in rows:
             metrics = json.loads(raw_metrics)
             summary["runs"] += 1
-            summary["passed"] += int(status == "completed")
+            if path in ("calculate", "direct", "reuse"):
+                summary[path] += int(status == "completed")
+            else:
+                summary["reviewed"] += 1
+                summary["passed"] += int(status == "completed" and verdict in ("passed", None))
             summary["retries"] += metrics.get("retry_count", 0)
             summary["reused"] += metrics.get("reused_steps", 0) + int(metrics.get("candidate_reused", False))
             for call in json.loads(raw_calls):

@@ -87,6 +87,11 @@ class StudioStore:
                 CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,project TEXT REFERENCES projects(id),title TEXT,updated INTEGER);
                 CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY,chat TEXT REFERENCES chats(id),role TEXT,content TEXT,meta TEXT);
                 CREATE INDEX IF NOT EXISTS conversation ON messages(chat,seq);
+                CREATE TABLE IF NOT EXISTS result_links(
+                    fingerprint TEXT PRIMARY KEY,
+                    message INTEGER NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+                    step TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS result_message ON result_links(message);
                 CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY,project TEXT REFERENCES projects(id),name TEXT,text TEXT,style TEXT,raw BLOB);
                 CREATE INDEX IF NOT EXISTS project_files ON files(project);
                 INSERT OR IGNORE INTO projects VALUES ('default','我的项目');
@@ -139,14 +144,38 @@ class StudioStore:
                 db.execute(
                     "INSERT INTO chats VALUES (?,?,?,?)", (chat, project, " ".join(user.split())[:48], now)
                 )
+            insert = "INSERT INTO messages(chat,role,content,meta) VALUES (?,?,?,?)"
+            db.execute(insert, (chat, "user", _string(user), "{}"))
+            # Local links only. Backups contain the conversation, never authority
+            # to reuse a run in another project or database.
+            links = meta.pop("_result_links", {}) if meta else {}
+            seq = db.execute(insert, (chat, "assistant", _string(answer),
+                                      json.dumps(meta or {}, ensure_ascii=False))).lastrowid
             db.executemany(
-                "INSERT INTO messages(chat,role,content,meta) VALUES (?,?,?,?)",
-                [
-                    (chat, "user", _string(user), "{}"),
-                    (chat, "assistant", _string(answer), json.dumps(meta or {}, ensure_ascii=False)),
-                ],
+                "INSERT OR REPLACE INTO result_links VALUES(?,?,?)",
+                [(key, seq, step) for key, step in links.items()],
             )
             return chat
+
+    def linked_result(self, project, fingerprint):
+        with self.db() as db:
+            row = db.execute(
+                """SELECT json_extract(m.meta,'$.workflow_id') AS run_id, l.step
+                   FROM result_links l JOIN messages m ON l.message=m.seq
+                   JOIN chats c ON c.id=m.chat
+                   WHERE l.fingerprint=? AND c.project=? AND m.role='assistant'""",
+                (fingerprint, project),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def clear_results(self, project):
+        with self.db(True, snapshot=False) as db:
+            count = db.execute(
+                """DELETE FROM result_links WHERE message IN (
+                   SELECT m.seq FROM messages m JOIN chats c ON c.id=m.chat WHERE c.project=?)""",
+                (project,),
+            ).rowcount
+        return {"cleared": count}
 
     @staticmethod
     def _messages(db, chat):

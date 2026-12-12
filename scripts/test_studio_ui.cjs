@@ -271,6 +271,10 @@ const { chromium } = require("playwright-core"),
       const q = route.request().postDataJSON();
       previews.push(q);
       return route.fulfill({ json: {
+        task_path: q.text === "32+7" ? "calculate" : q.text === "润色：早上好" && !q.force_review ? "direct" : "standard",
+        reuse: q.text === "复用已核对的答案" && !q.skip_reuse ?
+          { id: "verified", at: 1700000000, previous_calls: 4, answer: "<b>历史答案</b>", confirmation: "approved" } : null,
+        parts: q.incremental ? [{name:"A.txt", reused:true, output:"甲方报价"}, {name:"B.txt", reused:false}] : null,
         confirmation: "preview-" + previews.length, mode: "测试", max_calls: 4,
         candidates: ["m1", "m2"].map(id => ({
           id, label: "候选 " + id, selected: !q.smart_ids || q.smart_ids.includes(id), note: "历史记录 " + id,
@@ -323,6 +327,47 @@ const { chromium } = require("playwright-core"),
     assert.equal(submitted.smart, true);
     assert.deepEqual(submitted.smart_ids, ["m1"]);
     assert.equal(submitted.confirmation, "preview-4");
+    await p.fill("#prompt", "32+7");
+    await click("#preview");
+    await p.waitForSelector("#workflowRun");
+    assert.equal(await p.locator("dialog .routeChoices input").count(), 0);
+    await txt("在本机计算");
+    await p.waitForFunction(() => !document.querySelector("dialog").open);
+    await p.waitForSelector('#banner:has-text("模拟停止")');
+    assert.equal(submitted.text, "32+7");
+    await p.fill("#prompt", "润色：早上好");
+    await click("#preview");
+    await txt("增加独立验收");
+    await p.waitForSelector("#workflowRun");
+    assert.equal(previews.at(-1).force_review, true);
+    await click("#close");
+    await p.fill("#prompt", "复用已核对的答案");
+    await click("#preview");
+    await p.waitForSelector("#workflowReuse");
+    await click(".runPlan summary");
+    assert((await p.innerText("dialog")).includes("<b>历史答案</b>"));
+    await p.locator('dialog input[value="m2"]').uncheck();
+    assert(await p.locator("#workflowReuse").isHidden());
+    await p.locator('dialog input[value="m2"]').check();
+    await snap("reuse-preview");
+    await txt("本轮全部重做");
+    await p.waitForSelector("#workflowRun");
+    assert.equal(previews.at(-1).skip_reuse, true);
+    assert.equal(await p.locator("#workflowReuse").count(), 0);
+    await click("#close");
+    await click("#preview");
+    const replayRequest = p.waitForRequest("**/api/studio/workflow_send");
+    await click("#workflowReuse");
+    const replay = (await replayRequest).postDataJSON();
+    assert.equal(replay.reuse_id, "verified");
+    assert.equal(replay.confirmation, "approved");
+    await p.waitForSelector('#banner:has-text("模拟停止")');
+    await click("#preview");
+    await txt("按份提取");
+    await p.waitForSelector(".runPlan summary");
+    assert(previews.at(-1).incremental);
+    assert((await p.innerText("dialog")).includes("B.txt · 重新提取"));
+    await click("#close");
     await p.unroute("**/api/studio/workflow_preview");
     await p.unroute("**/api/studio/workflow_send");
     await p.unroute("**/api/studio/routing_*");

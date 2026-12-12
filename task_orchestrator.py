@@ -201,6 +201,8 @@ def task_preflight(data: dict, store: RuntimeConfig | None = None, *, source_sta
         for key, route in smart.items():
             routes.append({"role": key, **target_info(route["target"], store, settings), "detail": route["label"]})
         for role in ("planner", "executor", "reviewer"):
+            if smart and role != "executor" and getattr(store, "task_intent", {}).get("path") == "direct":
+                continue
             if role == "planner" and not data.get("path") and direct and not api_dispatch:
                 continue
             if api_dispatch and role in {'executor', 'reviewer'}:
@@ -433,13 +435,26 @@ class TaskRun:
         if evaluation_mode not in {"", "raw", "verified_raw"}:
             raise ValueError("评测路径无效")
         self.evaluation_mode = evaluation_mode
-        self.store, self.task, self.content = store.freeze(), task.strip(), content
+        self.task, self.content = task.strip(), content
+        # Only Studio can pin a shortcut on the server-side configuration. Never
+        # accept a caller-supplied answer or infer permission from the request body.
+        intent = getattr(store, "task_intent", {})
+        self.task_path = intent.get("path", "standard")
+        calculate = self.task_path == "calculate"
+        if self.task_path in ("direct", "calculate"):
+            from task_intent import assess
+            if (evaluation_mode or source_path or source_warnings or
+                    not calculate and not getattr(store, "smart_routes", {}) or
+                    assess(self.task, content) != intent):
+                raise ValueError("任务内容或执行路径已变化，请重新预览")
+            self.intent = dict(intent)
+        self.store = store if calculate else store.freeze()
         store = self.store
         self.settings = store.settings()
         self.local_unavailable = False
-        self.config_snapshot = store.public()
+        self.config_snapshot = {} if calculate else store.public()
         for role, target in self.settings["roles"].items():
-            if target.startswith("native:") and self.settings["role_models"][role] == "auto":
+            if not calculate and target.startswith("native:") and self.settings["role_models"][role] == "auto":
                 harness = target.split(":", 1)[1]
                 binding = self.settings["bindings"][harness]
                 default = binding["model"]
@@ -450,15 +465,15 @@ class TaskRun:
         self.mode = collaboration_mode if collaboration_mode is not None else self.settings["collaboration_mode"]
         if self.mode not in COLLABORATION_MODES:
             raise ValueError("协同策略无效")
-        self.smart_routes = getattr(store, "smart_routes", {})
+        self.smart_routes = {} if calculate else getattr(store, "smart_routes", {})
         self.route_lookahead = []
         self.api_dispatch = not self.smart_routes and self.mode == 'hybrid' and self.settings.get('api_dispatch', False) and not evaluation_mode
         self.dispatch_options = {}
         self.preparation_model = self.settings["role_models"]["local"]
         configured_local = self.settings["roles"]["local"]
-        if self.mode in ("hybrid", "local_only") and configured_local != "auto" and not store.profile(configured_local)["local"]:
+        if not calculate and self.mode in ("hybrid", "local_only") and configured_local != "auto" and not store.profile(configured_local)["local"]:
             self.preparation_model = "auto"
-        if self.mode == "local_only" and not self.smart_routes:
+        if not calculate and self.mode == "local_only" and not self.smart_routes:
             local = local_connection(store, self.settings, self.mode)
             if local:
                 self.settings["roles"] = {r: local for r in self.settings["roles"]}
@@ -480,7 +495,9 @@ class TaskRun:
                     "collaboration_mode": self.mode, "step_results": [], "upgrades": [],
                     "input_empty": not bool(content or source_path), "source_name": source_name,
                     "can_retry": not bool(content or source_path or self.smart_routes)}
-        if self.smart_routes:
+        if self.task_path in ("calculate", "direct"):
+            self.run.update(task_path=self.task_path, can_retry=False)
+        if self.smart_routes or calculate:
             self.run["smart_routing"] = True
             if getattr(store, "workflow_key", None):
                 self.run["workflow_key"] = store.workflow_key
@@ -1027,6 +1044,18 @@ class TaskRun:
             self.check_cancel()
             if not self.task:
                 raise ValueError("任务不能为空")
+            if self.smart_routes and getattr(self.store, "approved_result", None):
+                from workflow_reuse import apply_result
+                apply_result(self)
+                return self.run
+            if self.task_path == "calculate":
+                reason = self.intent["reason"]
+                self.run.update(status="completed", result=self.intent["answer"], routing="calculate",
+                                routing_decision={"direct": True, "reason": reason},
+                                acceptance={"status": "passed", "method": "deterministic", "reason": reason,
+                                            "issues": []})
+                self.stage("local_tools", reason)
+                return self.run
             if self.source_path:
                 from document_parser import parse_document_file
                 self.stage("read_file", "正在读取并解析任务资料", "running")
@@ -1101,13 +1130,25 @@ class TaskRun:
                 raise ValueError("；".join(dispatch["issues"]))
             self.dispatch_options = dispatch.get('harnesses', {})
             self.stage("dispatch", "仅本地处理，禁止外发" if self.mode == "local_only" else "已核对分工与预算；按实际连接记录端侧、云端和原生执行器")
-            if self.evaluation_mode != "raw":
+            if self.evaluation_mode != "raw" and self.task_path != "direct":
                 self.review_reservation()
                 self.reserve_review = True
             if self.smart_routes:
                 from adaptive_routing import stage as estimate_stage
                 from routing_policy import refresh
                 refresh(self.store, self.store.routing_policy, {r["target"] for r in self.smart_routes.values()})
+                if self.task_path == "direct":
+                    reason = self.intent["reason"]
+                    self.run.update(routing="direct", routing_decision={"direct": True, "reason": reason})
+                    self.stage("planning", reason, "skipped")
+                    answer = self.role_call("executor", self.task, self.content)
+                    self.check_cancel()
+                    self.run.update(status="completed", result=answer,
+                                    candidates=[{"purpose": "executor", "answer": answer}],
+                                    acceptance={"status": "not_evaluated", "method": "single_pass",
+                                                "reason": "已生成，未独立验收。"})
+                    self.stage("acceptance", "单次生成，未独立验收", "skipped")
+                    return self.run
                 self.route_lookahead = [self.review_forecast()]
             try:
                 context = self.content if self.evaluation_mode or self.api_dispatch else self.select_context()
@@ -1149,7 +1190,8 @@ class TaskRun:
                 if self.smart_routes and self.resume_state["plan"]:
                     self.run["plan"] = self.resume_state["plan"]
                     self.run["step_results"] = [
-                        dict(step, reused=True, duration_ms=0, reused_from=self.run["recovery"]["previous_run"])
+                        dict(step, reused=True, duration_ms=0,
+                             reused_from=step.get("reused_from") or self.run["recovery"]["previous_run"])
                         for step in self.resume_state["completed"]
                     ]
                 answer = self.resume_state["candidate"]
@@ -1210,7 +1252,8 @@ class TaskRun:
                 estimated_results = []
                 upcoming = {}
                 for step in steps:
-                    inputs = step_input(step, context, estimated_results)
+                    source = getattr(self.store, "unit_sources", {}).get(step["id"], context)
+                    inputs = step_input(step, source, estimated_results)
                     estimated_results.append({"id": step["id"], "status": "completed",
                                               "output": reused.get(step["id"], {}).get("output", step["expected_output"])})
                     if step["kind"] == "statistics" or step["id"] in reused:
@@ -1240,7 +1283,7 @@ class TaskRun:
                         previous = reused[step["id"]]
                         current.update({k: previous[k] for k in ("target", "location", "name", "route_label", "actual_route") if k in previous})
                         current.update(status="completed", output=previous["output"], reused=True, duration_ms=0,
-                                       reused_from=self.run["recovery"]["previous_run"])
+                                       reused_from=previous.get("reused_from") or self.run["recovery"]["previous_run"])
                     self.run["step_results"].append(current)
                 if any(step["kind"] == "harness" for step in steps):
                     self.run["can_retry"] = False
@@ -1361,6 +1404,8 @@ class TaskRun:
                                    "note": "差值对比一次原文输入，可能为负。估算不含 Harness 内部调用，不能作为计费或节省承诺。"}
             self.run["metrics"]["reported_total_tokens"] = (sum(c["usage"].get("total_tokens", c["usage"]["prompt_tokens"] + c["usage"]["completion_tokens"]) for c in calls)
                                                            if self.run["metrics"]["usage_complete"] else None)
+            if self.task_path == "calculate":
+                self.run["metrics"].update(model_count=0, retry_count=0, priced_calls=0)
             if self.smart_routes:
                 priced = [c for c in calls if "estimated_cost" in c]
                 recovery = self.run.get("recovery", {})
@@ -1433,6 +1478,10 @@ def _start_task(data: dict, store: RuntimeConfig | None = None, *, resume: dict 
     if getattr(store, "smart_routes", {}):
         fingerprint_data["smart_routes"] = store.smart_routes
         fingerprint_data["workflow_key"] = getattr(store, "workflow_key", "")
+        if getattr(store, "approved_result", None):
+            fingerprint_data["approved_result_id"] = store.approved_result["id"]
+    if getattr(store, "task_intent", {}).get("path") in ("calculate", "direct"):
+        fingerprint_data["task_path"] = store.task_intent["path"]
     if warnings:
         fingerprint_data["source_warnings"] = warnings
     if resume:
@@ -1447,7 +1496,17 @@ def _start_task(data: dict, store: RuntimeConfig | None = None, *, resume: dict 
         runner = TaskRun(store, task, content, source_name=os.path.basename(str(data.get("path") or data.get("source_name") or "任务资料")),
                           source_path=str(data.get("path") or ""), source_warnings=warnings, collaboration_mode=mode,
                           document_store=document_store)
-        if resume and runner.smart_routes:
+        if (runner.smart_routes and not resume and getattr(store, "part_plan", None)
+                and not getattr(store, "approved_result", None)):
+            runner.resume_state = store.part_plan
+            saved = runner.resume_state["completed"]
+            if saved:
+                runner.run["recovery"] = {
+                    "previous_run": saved[0]["reused_from"], "incremental": True,
+                    "reused_steps": [r["id"] for r in saved], "candidate_reused": False,
+                    "note": "仅沿用未变资料的已验收提取结果，本轮重新合并和验收。",
+                }
+        elif resume and runner.smart_routes:
             from smart_steps import checkpoint
             if not resume.get("workflow_key") or resume["workflow_key"] != runner.run.get("workflow_key"):
                 raise ValueError("任务恢复范围已变化，请重新预览")

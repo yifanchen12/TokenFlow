@@ -1,10 +1,10 @@
-# TokenFlow 1.5.0
+# TokenFlow 1.7.0
 
 **Send less context, switch models mid-conversation, and delegate multi-step work.**
 
 TokenFlow runs a project workspace on your computer. Search your files without a generation call, ask a model to work from selected excerpts, or run a plan with separate execution and review roles.
 
-[Windows x64 installer](https://github.com/yifanchen12/TokenFlow/releases/latest/download/TokenFlow-Setup.exe) · [Portable EXE](https://github.com/yifanchen12/TokenFlow/releases/latest/download/TokenFlow.exe) · [SHA-256](https://github.com/yifanchen12/TokenFlow/releases/latest/download/SHA256SUMS.txt) · [中文说明](README.zh-CN.md) · [Release notes](docs/release-1.0.md)
+[Windows x64 installer](https://github.com/yifanchen12/TokenFlow/releases/latest/download/TokenFlow-Setup.exe) · [Portable EXE](https://github.com/yifanchen12/TokenFlow/releases/latest/download/TokenFlow.exe) · [SHA-256](https://github.com/yifanchen12/TokenFlow/releases/latest/download/SHA256SUMS.txt) · [中文说明](README.zh-CN.md) · [Release notes](docs/release-1.7.md)
 
 ## Start here
 
@@ -13,7 +13,20 @@ TokenFlow runs a project workspace on your computer. Search your files without a
 3. For generation, configure your own providers in Settings / Classic Console. Bring your own model weights, accounts and quotas.
 4. Use the power button to stop the service. Closing a browser tab leaves the service running.
 
-## What changed in 1.5.0
+## What changed in 1.7.0
+
+One bid changes from 815 to 811. Does the new recommendation still fit your 820 budget? Choose **自动 · 跨模型分工 → 按份提取** and select a requirements file and a bid file. For the next revision, start a new chat in the same project, select the latest files and repeat the question. The preview identifies which extraction can be reused. TokenFlow regenerates the recommendation and checks it against the full revised sources.
+
+| Task | Behavior in automatic mode |
+| --- | --- |
+| A standalone expression such as `(360 - 24) / 8` | Local calculation with zero model calls |
+| A short, self-contained rewrite or translation | One generation under normal conditions. Add a separate review in the preview |
+| An identical task with a matching reviewed answer | Inspect the answer and opt in to reuse it locally for up to seven days, or generate again |
+| A revision to one of two files | In the synthetic test, four calls became three. Actual usage varies with the source, retries and output |
+
+The [test guide](docs/release-1.7.md) explains scope checks and how to reproduce the synthetic scenarios without a paid account. Open 用量与效率 to inspect reported usage. These checks do not establish a typical user's savings.
+
+## Project workflows
 
 Compare two bids against a budget and a deadline. Pin those constraints in project memory, then ask for separate extractions and a recommendation. After you review the model pool and material, up to two independent steps can run concurrently. A failed branch can resume from a reviewed checkpoint. If only the reviewer was unavailable, retry the review with the saved candidate.
 

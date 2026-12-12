@@ -162,7 +162,8 @@ def execute_plan(parent, context, estimates, audit):
             raise RuntimeError("没有可执行的步骤，请重新规划")
         jobs = []
         for step in ready:
-            inputs = step_input(step, context, results)
+            source = getattr(parent.store, "unit_sources", {}).get(step["id"], context)
+            inputs = step_input(step, source, results)
             if len(inputs) > 300000:
                 raise RuntimeError("步骤上下文超过 30 万字符，停止继续扩张")
             instruction = parent.step_instruction(step, step is results[-1])
