@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 
 import routing_policy as ledger
@@ -43,23 +44,45 @@ def preview_routes(store, candidates, tokens):
         rate, note = ledger.price(policy, target, route["model"], info["state"], info["key"])
         if rate is not None:
             note += f" {rate[0]:g} / {rate[1]:g} {policy['currency']} 每百万 Token"
+        if info["balance"].get("currency_mismatch"):
+            note += " · 余额币种不符，暂停分配"
+        elif rate is None and math.isfinite(info["balance"]["money"]):
+            note += " · 有余额限制，请补全单价后再使用"
         row["note"] = " · ".join(filter(None, (note, ledger.describe(info["state"], policy["currency"]))))
     automatic = policy["failover"] and policy["strategy"] != "manual"
     return [
         ledger.MODES[policy["strategy"]]
         + (" · 渠道拒绝、服务不可用或规划 JSON 无效时，可在勾选范围内改派" if automatic else " · 失败后不重试"),
-        "规划、执行和验收均可用勾选的模型。费用按输入与输出预留估算。未知单价不计为零。",
+        "按同类任务的预计输出比价，按输出上限预留。余额受限且缺少同币种报价时暂停分配。",
     ]
 
 
 def _enough(b, tokens, money):
     return (
         not b["blocked"]
+        and not b.get("currency_mismatch")
         and b["percent"] > 0
         and b["tokens"] >= tokens
         and b["money"] > 0
         and b["money"] >= money
     )
+
+
+def expected_output(info, model, kind, n, limit):
+    """Shrink the observed mean toward a short task-specific cold-start estimate."""
+    prior = {
+        "plan": 420,
+        "review": 180,
+        "extract": max(96, n // 6),
+        "translate": n,
+        "code": 800,
+        "reason": 640,
+        "write": 720,
+        "general": 384,
+    }[kind]
+    total, count = info.get("lengths", {}).get(model, {}).get(kind, (0, 0))
+    estimate = round((total + 2 * min(prior, limit)) / (count + 2))
+    return min(limit, max(1, estimate))
 
 
 def candidates(store, snapshot, stage, skipped=()):
@@ -79,6 +102,8 @@ def candidates(store, snapshot, stage, skipped=()):
         if n + out > stage["limit"]:
             continue
         rate, source = ledger.price(policy, target, model, info["state"], info["key"])
+        if rate is None and math.isfinite(b["money"]):
+            continue
         money = (rate[0] * n + rate[1] * out) / 1e6 if rate else 0
         if not _enough(b, n + out, money):
             continue
@@ -92,6 +117,8 @@ def candidates(store, snapshot, stage, skipped=()):
             warm_penalty = verdict["penalty"]
             source = verdict["reason"]
         kind = stage["kind"]
+        predicted = expected_output(info, model, kind, n, out)
+        cost = (rate[0] * n + rate[1] * predicted) / 1e6 if rate else None
         wins, count = info["stats"].get(model, {}).get(kind, (0, 0))
         # Beta(2,2) prior avoids letting a single result dominate cold-start choices.
         quality = (wins + 2) / (count + 4)
@@ -100,7 +127,7 @@ def candidates(store, snapshot, stage, skipped=()):
         if count:
             reason.append(f"同类通过 {wins}/{count}")
         if rate and not route.get("managed"):
-            reason.append(f"{source}预留约 {money:.6g} {currency}")
+            reason.append(f"{source} · 预计输出 {predicted} Token，约 {cost:.6g} {currency}，预留 {money:.6g}")
         else:
             reason.append(source)
         if pressure > 0.2:
@@ -114,6 +141,8 @@ def candidates(store, snapshot, stage, skipped=()):
                 currency=currency,
                 rate=rate,
                 money=money,
+                expected_cost=cost,
+                expected_output=predicted,
                 tokens=n + out,
                 kind=kind,
                 preferred=preferred,
@@ -123,13 +152,15 @@ def candidates(store, snapshot, stage, skipped=()):
                 reason=" · ".join(reason),
             )
         )
-    high = max((r["money"] for r in rows), default=0)
+    high = max((r["expected_cost"] or 0 for r in rows), default=0)
     for r in rows:
         deviation = 0 if r["preferred"] else 0.15
-        normalized = r["money"] / high if high and r["rate"] else (0.65 if not r["rate"] and high else 0)
+        normalized = (
+            r["expected_cost"] / high if high and r["rate"] else (0.65 if not r["rate"] and high else 0)
+        )
         loss = (1 - r["quality"]) + deviation + 0.5 * r["pressure"] + r["penalty"]
         if strategy == "cost":
-            r["score"] = (int(r["rate"] is None), r["money"], loss)
+            r["score"] = (int(r["rate"] is None), r["expected_cost"] or 0, loss)
         elif strategy == "quality":
             r["score"] = (0, loss - 0.6 * deviation, normalized)
         else:
@@ -139,8 +170,26 @@ def candidates(store, snapshot, stage, skipped=()):
 
 def assignment(groups, snapshot):
     """Minimize additive stage costs with shared per-channel token and currency constraints."""
+
+    # A cheaper sibling on the same endpoint may consume more *reserved* money.
+    # Only discard it if every resource and the objective are dominated.
+    def frontier(rows):
+        kept, by_channel = [], {}
+        for row in sorted(rows, key=lambda r: r["score"]):
+            if not _enough(snapshot[row["target"]]["balance"], row["tokens"], row["money"]):
+                continue
+            earlier = by_channel.setdefault(row["target"], [])
+            if any(r["tokens"] <= row["tokens"] and r["money"] <= row["money"] for r in earlier):
+                continue
+            earlier.append(row)
+            kept.append(row)
+        return kept
+
+    groups = [frontier(g) for g in groups]
     if any(not group for group in groups):
         return [], False
+    order = sorted(range(len(groups)), key=lambda i: (len(groups[i]), -min(r["tokens"] for r in groups[i])))
+    groups = [groups[i] for i in order]
     best, plan, visits = None, [], 0
     suffix = [(0, 0, 0)] * (len(groups) + 1)
 
@@ -173,7 +222,7 @@ def assignment(groups, snapshot):
                 used[target] = prev
 
     search(0, (0, 0, 0), [])
-    return plan, visits > 50000
+    return [row for _, row in sorted(zip(order, plan))], visits > 50000
 
 
 def stage(store, target, model, purpose, instruction, content, category_text=None):
@@ -228,7 +277,11 @@ def execute(runner, target, task, content, purpose, model, schema):
         if limited:
             runner.run.setdefault("routing_notes", []).append("候选组合较多，已达到搜索上限。")
         if not plan:
-            raise RuntimeError("当前候选无法满足阶段额度、上下文或本机负载要求。请检查调度设置和候选范围。")
+            if limited:
+                raise RuntimeError("在搜索上限内未找到可用组合，请缩小候选范围后重试。")
+            raise RuntimeError(
+                "当前候选无法满足阶段额度、报价、上下文或本机负载要求。请检查调度设置和候选范围。"
+            )
         choice = plan[0]
         route = runner.smart_routes[choice["id"]]
         ticket = ledger.reserve(store, policy, choice)
@@ -290,7 +343,13 @@ def execute(runner, target, task, content, purpose, model, schema):
         finally:
             if len(runner.run["calls"]) > before:
                 record = runner.run["calls"][-1]
-                record.update(category=now["kind"], decision=choice["reason"])
+                record.update(
+                    category=now["kind"],
+                    decision=choice["reason"],
+                    expected_output_tokens=choice["expected_output"],
+                    expected_cost=choice["expected_cost"],
+                    routing_key=choice["key"],
+                )
                 if cause:
                     record.update(retry_cause=cause, retry_note=REASONS[cause])
             ledger.settle(store, choice, ticket, record, cause, retry)

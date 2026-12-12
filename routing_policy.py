@@ -248,8 +248,6 @@ def balance(state, currency):
     if headers.get("reset_at", 0) > now:
         tokens.append(headers["remaining_tokens"])
     money = feed.get("remaining_money")
-    if money and feed.get("currency") != currency:
-        money = None
     active = holds(state).values()
     percent = min(
         (w["percent"] for w in feed.get("windows", []) if not w["reset"] or w["reset"] > now), default=100
@@ -257,6 +255,7 @@ def balance(state, currency):
     return dict(
         tokens=min(tokens) - sum(h["tokens"] for h in active) if tokens else math.inf,
         money=money - sum(h["money"] for h in active) if money is not None else math.inf,
+        currency_mismatch=money is not None and feed.get("currency") != currency,
         percent=percent,
         blocked=state.get("cooldown", 0) > now,
     )
@@ -273,6 +272,8 @@ def describe(state, currency):
             notes.append(feed["note"])
     if "remaining_money" in feed:
         notes.append(f"余额约 {feed['remaining_money']:.5g} {feed['currency']}")
+        if currency != feed["currency"]:
+            notes.append("币种不同，暂停分配")
     for w in feed.get("windows", []):
         if not w["reset"] or w["reset"] > time.time():
             notes.append(f"{w['minutes'] or '当前'} 分钟窗口剩余 {w['percent']:g}%")
@@ -295,7 +296,7 @@ def settings_api(action, data):
         refresh(store, policy, force=True)
     if action == "routing_reset":
         with transaction(store) as db:
-            db.execute("DELETE FROM settings WHERE id LIKE 'routing:learn/%'")
+            db.execute("DELETE FROM settings WHERE id LIKE 'routing:learn/%' OR id LIKE 'routing:length/%'")
     rows = []
     available = profiles(store)
     with store.connect() as db:
@@ -342,6 +343,7 @@ def snapshot(store, routes, policy):
                 state=state,
                 balance=balance(state, policy["currency"]),
                 stats=_get(db, "learn/" + key, {}),
+                lengths=_get(db, "length/" + key, {}),
             )
     return values
 
@@ -356,6 +358,9 @@ def reserve(store, policy, choice):
         b = balance(state, policy["currency"])
         if (
             b["blocked"]
+            or b["currency_mismatch"]
+            or (math.isfinite(b["money"]) and choice["rate"] is None)
+            or price(policy, choice["target"], choice["model"], state, key)[0] != choice["rate"]
             or b["percent"] <= 0
             or b["tokens"] < choice["tokens"]
             or b["money"] < choice["money"]
@@ -400,6 +405,14 @@ def settle(store, choice, identity, record, cause="", retry=0):
                     feed["remaining_money"] = max(0, feed["remaining_money"] - cost)
             if "headers" in state:
                 state["headers"]["remaining_tokens"] = max(0, state["headers"]["remaining_tokens"] - total)
+            if record.get("status") == "completed" and not record.get("error_code") and output > 0:
+                lengths = _get(db, "length/" + key, {})
+                kinds = lengths.setdefault(choice["model"], {})
+                size, count = kinds.get(choice["kind"], [0, 0])
+                if count >= 32:
+                    size, count = round(size / 2), count // 2
+                kinds[choice["kind"]] = [size + output, count + 1]
+                _put(db, "length/" + key, lengths)
         if record.get("quota_headers"):
             state["headers"] = dict(record["quota_headers"])
             state["headers"].setdefault("reset_at", time.time() + 60)
