@@ -339,7 +339,11 @@ def response_text(response: dict[str, Any]) -> str:
     reason = choices[0].get("finish_reason")
     if reason is not None and not isinstance(reason, str):
         raise ProviderError("提供商完成状态结构无效", usage=usage)
-    if reason in {"length", "max_tokens", "content_filter", "tool_calls", "function_call", "tool_use", "pause_turn"}:
+    if reason in {"length", "max_tokens"}:
+        error = ProviderError("提供商输出达到长度上限，不能作为完整答案", usage=usage)
+        error.output_limit = True
+        raise error
+    if reason in {"content_filter", "tool_calls", "function_call", "tool_use", "pause_turn"}:
         raise ProviderError("提供商输出未完成，不能作为完整答案", usage=usage)
     message = choices[0].get("message", {})
     content = message.get("content") if isinstance(message, dict) else None

@@ -73,6 +73,7 @@ def verify(call):
     fallback, cheap = "adaptive-backup", "adaptive-cheap"
     rates = {fallback: 9, cheap: 1}
     catalogs, attempts = [], []
+    review_limit = False
 
     class Endpoint(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -116,10 +117,15 @@ def verify(call):
             prompt = json.dumps(data["messages"], ensure_ascii=False)
             review = "candidate_answer" in prompt
             attempts.append((model, review))
-            if model == cheap:
+            if model == cheap and not review_limit:
                 return self.reply(402, {"error": {"code": "insufficient_quota"}})
-            if "ALPHA-829" not in prompt:
+            if "ALPHA-829" not in prompt or "PARTIAL_VERDICT" in prompt:
                 return self.reply(400, {})
+            if model == cheap and review:
+                return self.reply(200, {
+                    "choices": [{"message": {"content": "PARTIAL_VERDICT"}, "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 80, "completion_tokens": 1024, "total_tokens": 1104},
+                })
             answer = (
                 json.dumps(dict(passed=True, issues=[], reason="已核对", evidence=[]))
                 if review
@@ -200,6 +206,19 @@ def verify(call):
             print(
                 "PASS packaged live catalog fixture, cost routing, HTTP 402 failover, review, quota and learning"
             )
+            review_limit = True
+            attempts.clear()
+            call("routing_save", **config)
+            task.update(request_id=uuid.uuid4().hex, skip_reuse=True)
+            preview = call("workflow_preview", **task)
+            result = call("workflow_send", **task, confirmation=preview["confirmation"])
+            assert attempts == [(cheap, False), (cheap, True), (fallback, True)], attempts
+            assert result["meta"]["workflow_status"] == "completed"
+            assert result["meta"]["workflow_metrics"]["retry_count"] == 1
+            after = {row["id"]: row for row in call("routing_settings")["channels"]}
+            assert after[cheap]["quota"] == 50000 - 92 - 1104
+            assert after[fallback]["quota"] == 50000 - 92
+            print("PASS packaged review-only failover, isolated partial output and charged usage")
         finally:
             server.shutdown()
             thread.join()

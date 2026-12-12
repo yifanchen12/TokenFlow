@@ -247,6 +247,55 @@ class AdaptiveTests(unittest.TestCase):
         self.assertEqual(calls, ["alpha"])
         self.assertEqual(result["meta"]["workflow_status"], "failed")
 
+    def run_limited_review(self, reason, selected=None, **policy):
+        from task_orchestrator import TaskRun
+
+        dispatch("routing_save", {**self.opts, **policy})
+        store, _ = smart_config(self.runtime.freeze(), selected)
+
+        def response(text, finish="stop", tokens=10):
+            return {
+                "choices": [{"message": {"content": text}, "finish_reason": finish}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": tokens},
+            }
+
+        replies = [
+            response("申请 A91。"),
+            response('{"passed":true', reason, 1024),
+            response(json.dumps({"passed": True, "issues": [], "reason": "符合", "evidence": []})),
+        ]
+        with patch.object(ConnectionClient, "_request", side_effect=replies) as request:
+            result = TaskRun(store, "翻译这段话", "Apply for A91.").execute()
+        return result, [call.args[1] for call in request.call_args_list]
+
+    def test_review_output_limit_retries_only_the_review(self):
+        for reason in ("length", "max_tokens"):
+            with self.subTest(reason=reason):
+                result, requests = self.run_limited_review(reason)
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(result["result"], "申请 A91。")
+                self.assertEqual([c["purpose"] for c in result["calls"]], ["executor", "reviewer", "reviewer"])
+                self.assertEqual(result["calls"][1]["retry_cause"], "review_limit")
+                self.assertEqual(result["calls"][1]["usage"]["completion_tokens"], 1024)
+                self.assertEqual(result["metrics"]["reported_total_tokens"], 1104)
+                self.assertEqual(len(requests), 3)
+                self.assertNotEqual(requests[1]["model"], requests[2]["model"])
+                self.assertEqual(requests[1]["messages"], requests[2]["messages"])
+
+    def test_review_output_limit_respects_scope_and_filtering(self):
+        for reason, options in (
+            ("length", {"selected": ["m1"]}),
+            ("length", {"strategy": "manual"}),
+            ("length", {"failover": False}),
+            ("content_filter", {}),
+        ):
+            with self.subTest(reason=reason, options=options):
+                result, requests = self.run_limited_review(reason, **options)
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(result["status"], "needs_review")
+                self.assertEqual(result["result"], "申请 A91。")
+                self.assertNotEqual(result["acceptance"]["status"], "passed")
+
     def test_invalid_planner_json_is_not_a_success(self):
         plan = dict(
             acceptance_criteria=["保留编号"],

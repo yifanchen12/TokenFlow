@@ -954,9 +954,13 @@ class TaskRun:
             review = json_object(text, "验收")
         except (ValueError, ProviderError) as exc:
             code = "invalid_json" if isinstance(exc, ValueError) else "incomplete_response" if exc.usage else "transport"
+            reason = "验收输出无效或未完整返回，候选已保留，请复核"
+            if getattr(exc, "output_limit", False):
+                code = "review_limit"
+                reason = "验收输出达到阶段上限，候选已保留。请检查验收输出预算和候选渠道。"
             if self.run["calls"]:
                 self.run["calls"][-1]["error_code"] = code
-            return {"passed": False, "issues": [], "reason": "验收输出无效或未完整返回，候选已保留，请复核",
+            return {"passed": False, "issues": [], "reason": reason,
                     "status": "invalid", "method": "model_review", "error_code": code, "repairable": False}
         if structured_kind(self.task):
             try:

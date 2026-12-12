@@ -345,6 +345,23 @@ def execute(runner, target, task, content, purpose, model, schema):
             return output
         except Exception as exc:
             runner.check_cancel()
+            # A truncated verdict is not a quota failure. Charge the attempt,
+            # keep the channel available and pass only the original review input.
+            if getattr(exc, "output_limit", False):
+                if (
+                    purpose in ("reviewer", "recheck")
+                    and not skipped
+                    and policy["failover"]
+                    and policy["strategy"] != "manual"
+                    and len(runner.run["calls"]) < runner.settings["max_calls"]
+                    and any(r["target"] != choice["target"] for r in groups[0])
+                ):
+                    skipped.add(choice["target"])
+                    runner.run["calls"][-1].update(
+                        retry_cause="review_limit", retry_note="验收输出达到上限，改用另一已选渠道复核"
+                    )
+                    continue
+                raise
             cause = classify_error(exc, route)
             if not cause:
                 raise
